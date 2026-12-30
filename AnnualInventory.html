@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>在册 · Kept | 离线年度清单</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#14161a;color:#f5f6fa;font:16px/1.7 system-ui,sans-serif}
+main{max-width:660px;margin:7vh auto;padding:26px}h1{font-size:30px;margin:8px 0}b{color:#61dfbe}
+p,ol{color:#c4cbd4}ol{padding-left:22px}li{padding-bottom:9px}section{background:#22252b;padding:26px;border:1px solid #353940;border-radius:16px;margin:24px 0}
+input{max-width:100%;display:block;margin-top:12px}input::file-selector-button,a{font:600 15px system-ui;color:#10211e;background:#61dfbe;padding:11px 16px;border:0;border-radius:9px;margin-right:12px;text-decoration:none;cursor:pointer}
+a:not([hidden]){display:inline-block}#status{word-break:break-word;color:#ffe0a4}footer{font-size:14px;color:#adb5bd}
+</style>
+<main>
+<b>在册 · Kept　/　手动同步</b>
+<h1>生成目标端年度清单</h1>
+<p>在能看到目标目录的电脑上使用。工具仅整理文件路径和大小，无需联网，不读取原片内容。系统或挂载软件可能自行访问网络。</p>
+<ol>
+<li>在备份端选择本次年度核对的完整目标目录。目录名不是四位年份时，先填写对应年份。如果素材分散在多个年份目录之外，请在在册中盘点整个位置。</li>
+<li>核对年份和文件数，保存 JSON 文件。清单含文件名和相对路径，请妥善保管。</li>
+<li>回到 Mac 的在册，打开对应位置和年份的「手动同步」，点击「导入目标清单」。</li>
+</ol>
+<section>
+<label for="year">核对年份（四位年份目录可自动识别）</label>
+<input id="year" inputmode="numeric" maxlength="4" placeholder="例如 2022">
+<label for="folder">选择目标端的年份目录</label>
+<input id="folder" type="file" webkitdirectory multiple>
+<p id="status" role="status">部分浏览器会提示“上传文件”。本页没有上传功能，数据仅在这台电脑上处理。</p>
+<a id="save" hidden>保存 JSON 清单</a>
+</section>
+<footer>仅统计在册支持的照片、视频和 XMP，不含隐藏文件、照片图库包或其他文件。浏览器可能跳过无权限的目录。清单匹配无法证明内容完整。</footer>
+</main>
+<script>
+"use strict";
+function buildAnnualList(files, year = "") {
+  const supported = /\.(mov|mp4|m4v|avi|mkv|mts|jpg|jpeg|heic|heif|png|gif|webp|tiff|tif|dng|arw|nef|cr2|cr3|raf|rw2|orf|avif|bmp|xmp)$/i;
+  const entries = [];
+  let root = "";
+  for (const file of files) {
+    const parts = file.webkitRelativePath.split("/");
+    const dir = parts.shift();
+    if (!dir || !/^[1-9]\d{3}$/.test(year || dir) || (year && /^\d{4}$/.test(dir) && year !== dir) ||
+        (root && dir !== root) || !parts.length)
+      throw new Error("请选择单个完整目录，确认四位年份与目标一致。");
+    root = dir;
+    if (parts.some(p => !p || p.startsWith(".") || /\.(photoslibrary|photolibrary|aplibrary|app|bundle)$/i.test(p))) continue;
+    if (!supported.test(file.name)) continue;
+    if (!Number.isSafeInteger(file.size) || file.size < 0) throw new Error("部分文件大小无法读取，未生成清单。");
+    entries.push({Path:parts.join("/"),Size:file.size});
+  }
+  if (!entries.length) throw new Error("没有找到支持的文件，请检查目录和读取权限。");
+  return {format:"kept-annual-1",year:Number(year || root),createdAt:new Date().toISOString(),files:entries};
+}
+const folder = document.getElementById("folder");
+const statusText = document.getElementById("status");
+const save = document.getElementById("save");
+const yearInput = document.getElementById("year");
+let lastURL;
+yearInput?.addEventListener("input", () => {
+  save.hidden = true;
+  folder.value = "";
+  statusText.textContent = "请重新选择该年份对应的完整目标目录。";
+});
+folder.addEventListener("change", () => {
+  save.hidden = true;
+  if (lastURL) URL.revokeObjectURL(lastURL);
+  try {
+    const list = buildAnnualList(folder.files,yearInput?.value.trim());
+    const total = list.files.reduce((n,f) => n+BigInt(f.Size),0n);
+    statusText.textContent = list.year+" 年 · "+list.files.length+" 个文件 · "+total+" 字节";
+    lastURL = URL.createObjectURL(new Blob([JSON.stringify(list)],{type:"application/json"}));
+    save.href = lastURL;
+    save.download = "在册-目标清单-"+list.year+".json";
+    save.hidden = false;
+  } catch (error) {
+    statusText.textContent = error.message;
+  }
+});
+</script>
+</html>

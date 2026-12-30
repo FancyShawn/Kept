@@ -1,0 +1,280 @@
+import Foundation
+
+enum ImportClass:Hashable {
+    case fresh, fill, duplicate, replica, review, removed
+}
+struct Addition {
+    let part: Component
+    let relative: String
+    var output: Component {
+        var value = part
+        value.file = relative
+        return value
+    }
+}
+struct ImportRow: Identifiable {
+    var id = UUID()
+    let incoming: CopyInfo
+    let kind: ImportClass
+    let detail: String
+    var anchor: CopyInfo?
+    var writes: [Addition] = []
+    var bytes: Int64 { writes.reduce(0) { $0 + $1.part.size } }
+    var recommended: Bool { kind == .fresh || kind == .fill }
+    var allowed: Bool { !writes.isEmpty }
+    var extensions: String { writes.map(\.part.ext).joined(separator:" + ") }
+}
+
+struct ImportPlan {
+    let input: Source
+    let destination: Source
+    let rows: [ImportRow]
+    let selectedProject:MediaProject?
+
+    // The rows here have already been classified against each actual destination.
+    init(input:Source,destination:Source,rows:[ImportRow],project:MediaProject?) {
+        self.input = input
+        self.destination = destination
+        self.rows = rows
+        selectedProject = project
+    }
+
+    init(input: Source, destination: Source, library: Catalog,project:MediaProject? = nil) {
+        self.input = input
+        self.destination = destination
+        selectedProject = project
+        var planner = Planner(target:destination,library:library,project:project)
+        let skipped = (destination.folderRules ?? [:]).compactMap { $0.value == .skip ? $0.key.lowercased()+"/" : nil }
+        self.rows = planner.build(input.copies).map { row in
+            guard !skipped.isEmpty, row.writes.contains(where:{ write in
+                let relative = write.relative.lowercased()
+                return skipped.contains { relative.hasPrefix($0) || write.part.file.lowercased().hasPrefix($0) }
+            }) else { return row }
+            return ImportRow(incoming:row.incoming,kind:.review,detail:"目标子目录已排除，请调整目录归属或选择另一位置。")
+        }
+    }
+
+    func simulatedResult(_ ids: Set<UUID>) -> Source {
+        var result = destination
+        for row in rows where ids.contains(row.id) && row.allowed {
+            let files = row.writes.map(\.output)
+            if let anchor = row.anchor, let index = result.copies.firstIndex(where:{ $0.primary == anchor.primary }) {
+                result.copies[index].files += files
+            } else {
+                result.copies.append(CopyInfo(day:row.incoming.day,place:row.incoming.place,files:files))
+            }
+        }
+        return result
+    }
+
+    static func sample(_ library: Catalog, year: Int,project:MediaProject? = nil) -> ImportPlan? {
+        guard let target = library.importLocations.first else { return nil }
+        let originals = Catalog.example(year:year).assets()
+        var src = Source(name:"Apple 照片导出",groupID:target.groupID)
+        for n in [30,31] {
+            let file = Component(ext:"HEIC",size:4_310_200,hash:String(n),file:"\(year)/旅行/IMG_\(9000+n).HEIC")
+            src.copies.append(CopyInfo(day:"\(year)-11-02",place:"旅行",files:[file]))
+        }
+        for index in [4,9,0,1,5,7,8] {
+            let item = originals[index]
+            var parts = item.files
+            if index == 7, let mov = parts.firstIndex(where:{$0.ext == "MOV"}) {
+                parts[mov].hash = "999"
+            }
+            if [1,8].contains(index) {
+                parts.append(Component(ext:"XMP",size:3210,hash:String(200+index),file:parts[0].stem+".XMP"))
+            }
+            if index == 1 { parts[0].file = "旅行/湖边的船.JPG" }
+            src.copies.append(CopyInfo(day:item.day,place:item.place,files:parts))
+        }
+        return ImportPlan(input:src,destination:target,library:library,project:project)
+    }
+}
+
+private struct Planner {
+    let archive:ArchiveRule
+    let selectedProject:MediaProject?
+    let knownProjects:[String:String]
+    let libraryEdits:[String:Date]
+    let target:Source
+    let projects:[MediaProject]
+    let years:[String:Int]
+    let primary: [String:[CopyInfo]]
+    let paths: [String:[CopyInfo]]
+    let paired: [String:[CopyInfo]]
+    let present: Set<String>
+    let known: Set<String>
+    let deleted: Set<String>
+    var occupied: Set<String>
+
+    init(target:Source, library:Catalog,project:MediaProject?) {
+        archive = library.archiveRule(target)
+        self.target = target
+        selectedProject = project
+        projects = library.projects
+        var knownProjects = [String:String]()
+        if !library.projects.isEmpty {
+            for asset in library.assets() { knownProjects[asset.id] = asset.project?.name }
+        }
+        self.knownProjects = knownProjects
+        libraryEdits = library.current.projectEdits ?? [:]
+        years = library.current.yearOverrides ?? [:]
+        primary = Dictionary(grouping:target.copies,by:\.id)
+        paths = Dictionary(grouping:target.copies) { $0.files[0].stem.lowercased() }
+        paired = Dictionary(grouping:target.copies.filter { $0.files[0].liveID != nil }) { $0.files[0].liveID! }
+        let files = target.copies.flatMap(\.files)
+        occupied = Set(files.map { $0.stem.lowercased() })
+        present = Set(files.map(\.hash))
+        let others = library.sources.filter { $0.id != target.id }.flatMap { $0.catalogView.copies }
+        known = Set(others.map(\.id))
+        deleted = Set(library.deleted.keys)
+    }
+
+    mutating func build(_ input: [CopyInfo]) -> [ImportRow] {
+        // Collect complementary exports before deciding which duplicate to keep.
+        var groups = [String:[CopyInfo]]()
+        var order = [String]()
+        for copy in input {
+            let key = copy.files[0].ext == "XMP" ? "xmp:"+copy.primary : copy.id
+            if groups[key] == nil { order.append(key) }
+            groups[key,default:[]].append(copy)
+        }
+        var rows = [ImportRow]()
+        for key in order {
+            let group = groups[key]!
+            var best = group[0]
+            var conflict = false
+            for extra in group.dropFirst() {
+                best.uncertain = best.uncertain || extra.uncertain
+                for part in extra.files.dropFirst() {
+                    if let existing = best.files.first(where: { $0.ext == part.ext }) {
+                        if existing.hash != part.hash { conflict = true }
+                    } else { best.files.append(part) }
+                }
+            }
+            let first = conflict ? ImportRow(incoming:best,kind:.review,detail:"本批次含不同版本的同类组件") : classify(best)
+            rows.append(first)
+            for extra in group.dropFirst() {
+                rows.append(ImportRow(incoming:extra,kind:conflict ? .review : .duplicate,
+                    detail:conflict ? "同一主文件的组件内容冲突" : "批内重复 · 已归入 "+best.files[0].name))
+            }
+        }
+        // Never allow two independently selectable rows to write to the same resource.
+        let owners = Dictionary(grouping:rows.flatMap { row in row.writes.map { ($0.relative.lowercased(),row.id) } },by:{ $0.0 })
+        let contested = Set(owners.values.filter { $0.count > 1 }.flatMap { $0.map { $0.1 } })
+        return rows.map { contested.contains($0.id) ? ImportRow(incoming:$0.incoming,kind:.review,detail:"多项指向同一目标，请分批核对") : $0 }
+    }
+
+    mutating func classify(_ c:CopyInfo) -> ImportRow {
+        let main = c.files[0]
+        let stem = main.stem.lowercased()
+        let media = c.files.filter { $0.ext != "XMP" }
+        func stop(_ message:String, _ kind:ImportClass = .review, _ anchor:CopyInfo? = nil) -> ImportRow {
+            ImportRow(incoming:c,kind:kind,detail:message,anchor:anchor)
+        }
+        if c.files.contains(where:{ deleted.contains($0.hash) }) { return stop("保留全局删除标记",.removed) }
+        if c.files.contains(where:{ $0.size == 0 }) { return stop("存在空文件，暂不导入") }
+        let hasMovie = media.contains { $0.ext == "MOV" }
+        let sameNamePair = main.still && hasMovie
+        let identifiers = Set(media.compactMap(\.liveID))
+        if identifiers.count > 1 { return stop("照片与 MOV 的实况标识冲突") }
+        if c.uncertain && !sameNamePair { return stop("有多个同名文件，无法确定组件关系") }
+
+        let existing = main.ext == "XMP" ? [] : (primary[c.id] ?? [])
+        if let full = existing.first(where:{ target in
+            c.files.allSatisfy { part in target.files.contains { $0.hash == part.hash } }
+        }) { return stop("目标已包含全部文件",.duplicate,full) }
+        if main.ext == "MOV" && c.files.count == 1 && present.contains(c.id) {
+            return stop("MOV 已在目标中",.duplicate)
+        }
+        if existing.count > 1 { return stop("目标有多个相同主文件，无法选择补齐位置") }
+        let year = years[c.id] ?? Int(c.day.prefix(4)).flatMap { (1900...2200).contains($0) ? $0 : nil } ?? 0
+        if selectedProject?.excluded.contains(c.id) == true {
+            return stop("已手动移出该项目，请先核对项目归属")
+        }
+        var project = selectedProject?.name ?? knownProjects[c.id]
+        if project == nil && libraryEdits[c.id] == nil {
+            let annual = UploadLayout.join(archive.relativeDirectory(year) ?? "",archive.suffix(main.file))
+            if case .project(let id) = target.ruleForFile(annual) {
+                project = projects.first { $0.id == id && !$0.excluded.contains(c.id) }?.name
+            }
+        }
+        let folder = archive.relativeDirectory(year,project:project)
+        let intended = UploadLayout.join(folder ?? "",(archive.suffix(main.file,project:project) as NSString).deletingPathExtension)
+        var anchor = existing.first
+        var nearby = paths[stem] ?? []
+        if folder != nil, intended.lowercased() != stem {
+            nearby += paths[intended.lowercased()] ?? []
+        }
+        var manual = c.uncertain
+        if anchor == nil, main.still, let movie = c.files.first(where: { $0.ext == "MOV" }),
+           let matches = primary[movie.hash] {
+            guard matches.count == 1, matches[0].files[0].ext == "MOV" else {
+                return stop("该 MOV 对应多个目标，无法确定补齐位置")
+            }
+            anchor = matches[0]
+        }
+        if anchor == nil, let id = main.liveID, let matches = paired[id] {
+            guard matches.count == 1 else { return stop("多个目标具有相同实况标识") }
+            let match = matches[0].files[0]
+            guard (match.still && main.ext == "MOV") || (main.still && match.ext == "MOV") else {
+                return stop("同一实况存在不同版本，请核对",.review,matches[0])
+            }
+            anchor = matches[0]
+        }
+        if anchor == nil, nearby.count == 1 {
+            let other = nearby[0].files[0]
+            if (main.still && other.ext == "MOV") || (main.ext == "MOV" && other.still)
+                || main.ext == "XMP" || other.ext == "XMP" {
+                anchor = nearby[0]
+                manual = true
+            }
+        }
+        if let target = anchor {
+            if deleted.contains(target.id) { return stop("该目标已标记删除",.removed,target) }
+            let targetFiles = target.files
+            let allIDs = identifiers.union(targetFiles.compactMap(\.liveID))
+            if allIDs.count > 1 { return stop("与目标的实况标识冲突",.review,target) }
+            if target.uncertain && !targetFiles.contains(where:{ $0.ext == "MOV" }) {
+                return stop("目标有多个同名文件，无法确定组件关系",.review,target)
+            }
+            if target.uncertain { manual = true }
+            let base = targetFiles[0].stem
+            var additions = [Addition]()
+            for part in c.files {
+                if targetFiles.contains(where:{ $0.hash == part.hash }) { continue }
+                if targetFiles.contains(where:{ $0.ext == part.ext || ($0.still && part.still) }) {
+                    return stop("已有不同的 \(part.ext) 版本，禁止覆盖",.review,target)
+                }
+                additions.append(Addition(part:part,relative:base+"."+(part.file as NSString).pathExtension))
+            }
+            if additions.isEmpty { return stop("组件已存在",.duplicate,target) }
+            let message = manual ? "仅有文件名或配对信息不齐，请逐项确认" : "保留原件，沿用目标文件名"
+            return ImportRow(incoming:c,kind:manual ? .review : .fill,detail:message,anchor:target,writes:additions)
+        }
+        if main.ext == "XMP" { return stop("未找到可关联的主文件") }
+        if main.ext == "MOV" && main.liveID != nil { return stop("实况视频缺少可配对的静态照片") }
+        if main.still && main.liveID != nil && !sameNamePair { manual = true }
+        guard folder != nil else {
+            return stop("标准目录不在目标内或名称不适用于文件夹，请核对目标根目录和名称。")
+        }
+        let checkDate = project == nil && year > 0 && years[c.id] == nil && c.dateEvidence?.contains("待核对") == true
+        let reviewReason = checkDate ? (manual ? "请核对拍摄年份及实况照片配对" : "拍摄日期有疑问，请核对归档年份") : "配对信息不齐，请逐项确认"
+        manual = manual || checkDate
+        var base = intended
+        var counter = 1
+        while occupied.contains(base.lowercased()) {
+            counter += 1
+            base = intended+" (\(counter))"
+        }
+        occupied.insert(base.lowercased())
+        let additions = c.files.map {
+            Addition(part:$0,relative:base+"."+($0.file as NSString).pathExtension)
+        }
+        let knownElsewhere = known.contains(c.id)
+        let kind:ImportClass = manual ? .review : (knownElsewhere ? .replica : .fresh)
+        let message = manual ? reviewReason : (knownElsewhere ? "可选择为目标增加副本" :
+            (counter > 1 ? "同名不同内容，已另取文件名" : (project.map { "归入项目「"+$0+"」" } ?? "归入年度相册")))
+        return ImportRow(incoming:c,kind:kind,detail:message,writes:additions)
+    }
+}
