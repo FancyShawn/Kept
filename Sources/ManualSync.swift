@@ -110,12 +110,12 @@ struct ManualPlan {
         if evidence != nil { return "有差异" }
         if stale { return "计划已变化" }
         if superseded { return "已有更新盘点" }
-        if run == nil { return "准备计划" }
+        if run == nil { return "未校验" }
         if let totals = run?.totals, totals.date == run?.observed {
             if blocked > 0 { return "来源待核对" }
             return totals.count == files.count && (totals.bytes == nil || totals.bytes == bytes) ? "数量相符 · 待复核" : "数量或大小不符"
         }
-        return run?.transferred == nil ? "待手动同步" : "待复核"
+        return "待复核"
     }
     var step:Int {
         if run == nil || stale || superseded { return 1 }
@@ -239,7 +239,15 @@ struct ManualPlan {
             let prior = !superseded && (run?.observed != nil || run?.replacesObservation == true)
             return ManualRun(fingerprint:fingerprint,replacesObservation:prior,receiptFolder:relativeFolder)
         }
-        guard !superseded, !stale, var value = run else { throw CatalogError("计划有变化，请重新生成。") }
+        // A first or replacement receipt can start a run atomically. No
+        // persisted "transferred" state is needed before the user supplies it.
+        var value:ManualRun
+        if let run, !superseded, !stale {
+            value = run
+        } else if case .receipt(let inventory) = action {
+            guard inventory.date > (run?.observed ?? .distantPast) else { throw CatalogError("请使用最新的目标清单。") }
+            value = ManualRun(fingerprint:fingerprint,started:inventory.date)
+        } else { throw CatalogError("计划有变化，请重新生成。") }
         switch action {
         case .prepare: break
         case .transfer: value.transferred = Date()

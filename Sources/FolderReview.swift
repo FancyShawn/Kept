@@ -63,7 +63,7 @@ struct FolderReview {
             identity = origin
             let temp = try StagedPreviews(cache:cache)
             stage = temp
-            source = try await ScannerEngine.scan(draft,cache:temp.root,reuseCache:cache,progress:progress)
+            source = try await ScannerEngine.scan(draft,cache:temp.root,reuseCache:cache,skipPreviews:catalog.current.suppressedPreviews,progress:progress)
             close(try origin.openCurrent())
             guard source.path == draft.path else { throw CatalogError("目录路径已变化，请重新选择。") }
             next.updateSource(source)

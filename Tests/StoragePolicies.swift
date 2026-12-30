@@ -1,6 +1,53 @@
 import Foundation
 
+private func exerciseLocalDefaults(_ store:Storage) throws {
+    let personal = Catalog(demo:false)
+    guard personal.localStorageOnly, personal.devices.isEmpty,
+          personal.libraries.allSatisfy({ $0.groups.map(\.id) == [.local] && $0.sources.isEmpty }) else {
+        throw CatalogError("New libraries must start with local storage only")
+    }
+    var old = personal
+    old.groups += StorageGroup.legacyBackups(for:.photos)
+    old.libraries[1].groups += StorageGroup.legacyBackups(for:.files)
+    let upgraded = try store.decode(store.snapshot(old))
+    guard upgraded.localStorageOnly, upgraded.libraries.allSatisfy({ $0.groups.map(\.id) == [.local] }) else {
+        throw CatalogError("Unused legacy groups survived upgrade")
+    }
+    let manual = StorageGroup.backup(.cloud)
+    let phone = StorageGroup.backup(.phone)
+    let nas = StorageGroup.backup(.network)
+    var review = personal
+    review.sources.append(Source(name:"工作盘",groupID:.local,medium:.disk))
+    review.groups += [manual,nas]
+    guard !personal.hasBackupTarget, !review.hasBackupTarget else {
+        throw CatalogError("Local disks and empty groups must not enable annual review")
+    }
+    review.sources.append(Source(name:"离线归档",groupID:nas.id,path:"/Volumes/Archive",connected:false,medium:.network))
+    guard review.hasBackupTarget else { throw CatalogError("Offline NAS must keep annual review available") }
+    review.sources.removeLast()
+    guard !review.hasBackupTarget else { throw CatalogError("Last backup location was removed") }
+    review.sources.append(Source(name:"清单云盘",groupID:manual.id,connected:false,medium:.cloud))
+    guard review.hasBackupTarget else { throw CatalogError("Cloud review must not require a local mount") }
+    print("PASS · annual review follows registered backup locations, including offline NAS and unmounted cloud")
+    old.groups.append(manual)
+    old.sources.append(Source(name:"已登记",groupID:.cloud,connected:false,medium:.cloud))
+    old.libraries[0].lastWithdrawal = WithdrawnDirectory(workspace:old.workspaceID,library:old.current.id,index:0,
+        source:Source(name:"共享目录",groupID:.nas,connected:false,medium:.network))
+    let retained = try store.decode(store.snapshot(old))
+    guard retained.group(.phone) == nil, retained.group(.nas) != nil, retained.group(.cloud) != nil,
+          retained.group(manual.id) == manual, !retained.localStorageOnly,
+          manual.id != .cloud, manual.tier == .disaster, nas.tier == .cold,
+          phone.scope == .phone, !phone.requireXMP else {
+        throw CatalogError("Manual groups, disconnected locations and undo must survive upgrade")
+    }
+    if let index = old.groups.firstIndex(where:{ $0.id == .phone }) { old.groups[index].requireXMP = true }
+    let edited = try store.decode(store.snapshot(old))
+    guard edited.groups == old.groups else { throw CatalogError("Customized legacy rules must survive upgrade") }
+    print("PASS · Mac-only defaults, optional backups and legacy storage rule migration")
+}
+
 func exercisePolicies(_ store:Storage) throws {
+    try exerciseLocalDefaults(store)
     var cat = Catalog.example(year:2026)
     func item(_ id:String) -> Asset { cat.assets().first { $0.id == id }! }
     let window = cat.groups.firstIndex { $0.id == .local }!

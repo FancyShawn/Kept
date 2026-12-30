@@ -80,7 +80,8 @@ enum ScannerEngine {
     }
 
     static func scan(_ input: Source, cache: URL, forImport: Bool = false, reuseCache:URL? = nil,
-                     reuseLocalIndex:Bool = false, localInputOnly:Bool = false, progress: @escaping @Sendable (String) -> Void) async throws -> Source {
+                     reuseLocalIndex:Bool = false, localInputOnly:Bool = false, skipPreviews:Set<String> = [],
+                     progress: @escaping @Sendable (String) -> Void) async throws -> Source {
         var source = input
         if source.diskUUID == nil { source.captureDisk() }
         try source.requireDisk()
@@ -88,7 +89,7 @@ enum ScannerEngine {
         source.path = root.path
         let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.isDirectoryKey,.fileSizeKey,.contentModificationDateKey]
         if inPackage(root) {
-            throw CatalogError("请选普通文件夹。暂不读取 Apple 照片图库包。")
+            throw CatalogError("请选普通文件夹。Apple 照片图库请使用「导入 → 接入 Apple 照片」。")
         }
         var readError: Error?
         guard let dir = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
@@ -194,7 +195,7 @@ enum ScannerEngine {
                                     detectedOrigin:metadata.origin,dateEvidence:date.evidence)
                 if !pair && metadata.liveID != nil { unpairedDates[copy.primary] = metadata.date }
                 copies.append(copy)
-                for (index,file) in components.enumerated() where file.ext != "XMP" {
+                for (index,file) in components.enumerated() where file.ext != "XMP" && !skipPreviews.contains(file.hash) {
                     if !forImport && movies.contains(file.ext) && !LocalPreview.present(LocalPreview.movie(file.hash,in:cache)) {
                         progress("生成动态预览 · "+file.name)
                     }

@@ -213,7 +213,7 @@ struct HotExecution {
                     result.report.finished.formUnion(report.finished)
                     result.report.errors.merge(report.errors) { a,_ in a }
                     result.warn(report.warning)
-                    if report.files > 0 {
+                    if report.files > 0 || !report.finished.isEmpty {
                         progress("正在核对 "+target.source.name+" 的导入记录…")
                         var indexed:Source?
                         do {

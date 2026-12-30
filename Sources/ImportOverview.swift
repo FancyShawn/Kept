@@ -1,9 +1,11 @@
 import SwiftUI
+import ImageIO
 
 extension ImportCategory {
     var title:String {
         switch self {
         case .fresh: return "新素材"
+        case .restore: return "恢复已撤回的素材"
         case .fill: return "补全已有素材"
         case .replica: return "另存副本"
         case .manual: return "需要确认"
@@ -12,107 +14,82 @@ extension ImportCategory {
         case .removed: return "已标记删除"
         }
     }
-    var symbol:String {
-        switch self {
-        case .fresh: return "plus"
-        case .fill: return "doc.badge.plus"
-        case .replica: return "externaldrive"
-        case .manual: return "questionmark.circle"
-        case .duplicate: return "square.on.square"
-        case .blocked: return "exclamationmark.triangle"
-        case .removed: return "trash"
-        }
-    }
-    var tint:Color {
-        switch self {
-        case .fresh: return .accentInk
-        case .fill: return Color(red:0.39,green:0.76,blue:1)
-        case .replica: return Color(red:0.74,green:0.68,blue:1)
-        case .blocked, .manual: return .warn
-        case .duplicate, .removed: return Color(white:0.73)
-        }
-    }
 }
 
-extension ImportStage {
+extension ImportSection {
     var heading:String {
-        switch self {
-        case .included: return "本次处理"
+        switch id {
+        case .duplicates: return "重复"
+        case .deleted: return "已删除"
+        case .suggested:
+            if rows.allSatisfy({ $0.kind == .restore }) { return "可恢复" }
+            return rows.allSatisfy { $0.kind == .fresh } ? "新素材" : "可导入"
+        case .optional: return rows.allSatisfy { $0.previousDeletion != nil } ? "曾彻底删除 · 默认跳过" : "需要确认"
         case .completed: return "已完成"
         case .failed: return "未能完成"
         case .pending: return "尚未完成"
-        case .skipped: return "本次跳过"
+        case .skipped: return "已跳过"
         }
     }
 }
 
-extension ImportGroup {
-    var editable:Bool { (stage == .included || stage == .skipped) && rows.first?.allowed == true }
+extension ImportRow {
     var videoConflict:Bool {
-        category == .blocked && rows.allSatisfy { row in
-            guard let anchor = row.anchor,
-                  let video = row.incoming.files.first(where:{ $0.ext == "MOV" }) else { return false }
-            return row.incoming.files.first?.still == true && row.incoming.id == anchor.id &&
-                anchor.files.contains { $0.ext == "MOV" && $0.hash != video.hash }
+        guard !allowed, kind == .review, let anchor, incoming.files.first?.still == true,
+              incoming.id == anchor.id, let clip = incoming.files.first(where:{ $0.ext == "MOV" }) else { return false }
+        return anchor.files.contains { $0.ext == "MOV" && $0.hash != clip.hash }
+    }
+    var explanation:String {
+        if let previousDeletion {
+            return "相同内容曾于 \(previousDeletion.formatted(date:.numeric,time:.shortened)) 彻底删除。默认跳过，勾选后会重新导入。\n"+detail
+        }
+        if videoConflict { return "照片相同，附带的实况视频不同。保留图库中的视频，跳过来源中的版本。" }
+        if kind == .removed { return "你已在图库中删除这项素材。本次会自动跳过，如需恢复，请前往回收站。" }
+        if kind == .restore { return "这项素材曾被撤回。原件仍在原处，恢复到图库无需重新复制。" }
+        if kind == .fill && !restores.isEmpty { return "恢复之前撤回的文件，只复制缺少的部分。" }
+        if kind == .fill && writes.allSatisfy({ $0.part.ext == "XMP" }) {
+            return "只补上缺少的说明文件，已有原片保持不变。"
+        }
+        if kind == .duplicate && anchor != nil { return "图库里已经有这份素材的全部文件。" }
+        return detail
+    }
+    var gridLabel:String? {
+        if previousDeletion != nil { return "曾彻底删除" }
+        switch ImportCategory(self) {
+        case .fresh: return nil
+        case .restore: return "曾撤回"
+        case .fill where !restores.isEmpty: return "恢复并补全"
+        case .fill: return writes.allSatisfy { $0.part.ext == "XMP" } ? "补充信息" : "补全文件"
+        case .replica: return "另存副本"
+        case .manual: return incoming.dateEvidence?.contains("待核对") == true ? "核对日期" : "核对配对"
+        case .duplicate: return "重复"
+        case .blocked: return videoConflict ? "视频冲突" : "无法导入"
+        case .removed: return "已标记删除"
         }
     }
-    private var informationOnly:Bool {
-        category == .fill && rows.allSatisfy { $0.writes.allSatisfy { $0.part.ext == "XMP" } }
+    var mediaSymbol:String? {
+        guard let file = incoming.files.first else { return nil }
+        if file.still && incoming.files.contains(where:{ $0.ext == "MOV" }) { return "livephoto" }
+        return ScannerEngine.movies.contains(file.ext) ? "play.fill" : nil
     }
-    var headline:String {
-        let n = rows.count
-        if stage == .failed || stage == .pending { return "\(titleForDetail) · \(n) 项" }
-        switch category {
-        case .fresh:
-            let prefix = stage == .skipped ? "未选" : "新增"
-            if rows.allSatisfy({ $0.incoming.files.first?.still == true }) { return "\(prefix) \(n) 张照片" }
-            if rows.allSatisfy({ $0.incoming.files.first.map { ScannerEngine.movies.contains($0.ext) } == true }) {
-                return "\(prefix) \(n) 个视频"
-            }
-            return "\(prefix) \(n) 项素材"
-        case .fill:
-            if stage == .skipped { return "\(n) 项可补全" }
-            return informationOnly ? "给 \(n) 项已有素材补充信息" : "补全 \(n) 项已有素材"
-        case .replica: return stage == .skipped ? "\(n) 项在其他位置已有" : "另存 \(n) 份副本"
-        case .manual: return stage == .skipped ? "\(n) 项需要确认" : "手动确认 \(n) 项"
-        case .duplicate: return "\(n) 项重复"
-        case .blocked: return videoConflict ? "\(n) 张实况照片有冲突" : "\(n) 项暂时无法导入"
-        case .removed: return "\(n) 项已标记删除"
-        }
-    }
-    var titleForDetail:String { videoConflict ? "实况照片的视频版本冲突" : category.title }
+}
 
-    func explanation(project:MediaProject?) -> String {
-        if stage == .failed { return "打开查看失败原因。重试前请核对已写入的文件。" }
-        if stage == .pending { return "导入中途停止，请重新扫描后核对。" }
-        switch category {
-        case .fresh:
-            if stage == .skipped { return "这次不添加，可重新选择。" }
-            if let project { return "归入项目「"+project.name+"」。" }
-            if let path = rows.first?.writes.first?.relative,
-               let year = path.components(separatedBy:"年度/").dropFirst().first?.prefix(4),
-               year.count == 4, Int(year) != nil,
-               rows.allSatisfy({ $0.writes.first?.relative.contains("年度/\(year)/") == true }) {
-                return "归入 \(year) 年相册。"
-            }
-            return "按拍摄年份归档，已有项目归属的素材跟随项目。"
-        case .fill:
-            if stage == .skipped { return "这次不补文件，已有素材保持原样。" }
-            if informationOnly { return "只补上缺少的说明文件（XMP），图库数量不变。" }
-            let parts = Set(rows.lazy.flatMap { $0.writes.map(\.part.ext) })
-            if parts == ["MOV"] { return "给已有照片补上实况视频，不再添加一张照片。" }
-            if parts.allSatisfy({ ScannerEngine.images.contains($0) }) { return "为已有实况视频补上静态照片。" }
-            return "只补缺少的文件，保留已有原件。"
-        case .replica: return "其他位置记录过相同原片，需要多存一份时再选。"
-        case .manual: return stage == .skipped ? "请逐项确认拍摄日期或文件是否配对，暂时跳过。" : "请确认已核对日期和文件配对。"
-        case .duplicate:
-            if rows.allSatisfy({ $0.anchor != nil }) { return "图库已有相同内容，不再复制。" }
-            return "图库或本批中已有相同内容，不再复制。"
-        case .removed: return "保留原来的删除标记，避免重新导入。"
-        case .blocked:
-            if videoConflict { return "附带的视频版本不同，保留图库里的视频。" }
-            return rows.count == 1 ? rows[0].detail : "文件存在冲突或信息不完整，点开查看原因。"
+// Decode only posters already staged by this scan or cached locally. Never
+// reach back into a source folder when scrolling or opening a larger preview.
+private enum ImportPosters {
+    static func read(_ paths:[URL],pixels:Int) async -> CGImage? {
+        let options:[CFString:Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways:true,
+            kCGImageSourceCreateThumbnailWithTransform:true,
+            kCGImageSourceShouldCacheImmediately:true,
+            kCGImageSourceThumbnailMaxPixelSize:pixels
+        ]
+        for path in paths {
+            if Task.isCancelled { return nil }
+            if LocalPreview.present(path), let source = CGImageSourceCreateWithURL(path as CFURL,nil),
+               let image = CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary) { return image }
         }
+        return nil
     }
 }
 
@@ -121,78 +98,115 @@ struct ImportThumbnail:View {
     let demo:Bool
     let staged:URL?
     let cache:URL
-    private var image:NSImage? {
+    var fit = false
+    @State private var image:CGImage?
+    @State private var missing = false
+
+    private var paths:[URL] {
         let file = row.incoming.files[0]
         let key = file.ext == "XMP" ? row.anchor?.id ?? file.hash : file.hash
         if demo {
-            return Bundle.main.url(forResource:key,withExtension:"jpg",subdirectory:"Samples")
-                .flatMap { NSImage(contentsOf:$0) }
+            return [Bundle.main.url(forResource:key,withExtension:"jpg",subdirectory:"Samples")].compactMap { $0 }
         }
-        if let staged, let image = NSImage(contentsOf:LocalPreview.poster(key,in:staged)) { return image }
-        return NSImage(contentsOf:LocalPreview.poster(key,in:cache))
+        return [staged,cache].compactMap { $0.map { LocalPreview.poster(key,in:$0) } }
     }
     var body:some View {
         GeometryReader { geo in
-            if let image {
-                Image(nsImage:image).resizable().scaledToFill()
-                    .frame(width:geo.size.width,height:geo.size.height).clipped()
-            } else {
-                Image(systemName:"doc").foregroundStyle(Color.muted)
-                    .frame(width:geo.size.width,height:geo.size.height).background(Color.surface)
-            }
-        }.clipShape(RoundedRectangle(cornerRadius:7)).accessibilityHidden(true)
+            ZStack {
+                if let image {
+                    Image(decorative:image,scale:1).resizable().interpolation(.high)
+                        .aspectRatio(contentMode:fit ? .fit : .fill)
+                } else if missing {
+                    VStack(spacing:7) {
+                        Image(systemName:row.mediaSymbol ?? "doc").font(.title2)
+                        Text(row.incoming.files[0].name).font(.caption).lineLimit(1).truncationMode(.middle)
+                    }.foregroundStyle(Color.muted).padding(.horizontal,8)
+                }
+            }.frame(width:geo.size.width,height:geo.size.height)
+                .background(fit ? Color.photoMat : Color.surface).clipped()
+        }
+        .task(id:row.id) {
+            missing = false
+            let result = await ImportPosters.read(paths,pixels:fit ? 1200 : 480)
+            guard !Task.isCancelled else { return }
+            image = result
+            missing = result == nil
+        }
+        .onDisappear { image = nil }
+        .accessibilityHidden(true)
     }
 }
 
-struct ImportOverviewRow:View {
-    let group:ImportGroup
-    let project:MediaProject?
+struct ImportTile:View {
+    let row:ImportRow
+    let selected:Bool
+    let editing:Bool
     let demo:Bool
     let staged:URL?
     let cache:URL
-    let canSelect:Bool
-    let open:(ImportRow)->Void
+    let destination:String?
+    let diskIndex:Int?
+    let toggle:()->Void
+    let inspect:()->Void
     @State private var hover = false
+    private var selectable:Bool { editing && row.allowed }
+    private var name:String { row.incoming.files[0].name }
+    private let shape = RoundedRectangle(cornerRadius:8,style:.continuous)
+
     var body:some View {
-        let color = group.category.tint
-        let editable = canSelect && group.editable
-        HStack(spacing:14) {
-            Button { open(group.rows[0]) } label: {
-                HStack(spacing:15) {
-                    Image(systemName:group.category.symbol)
-                        .font(.system(size:19,weight:.medium)).foregroundStyle(color)
-                        .frame(width:40,height:40)
-                        .background(color.opacity(0.105),in:RoundedRectangle(cornerRadius:11))
-                    VStack(alignment:.leading,spacing:6) {
-                        Text(group.headline).font(.system(size:15,weight:.semibold))
-                        Text(group.explanation(project:project)).font(.system(size:12.5))
-                            .foregroundStyle(Color(white:0.7)).lineLimit(2)
-                    }.frame(maxWidth:.infinity,alignment:.leading)
-                }.frame(maxHeight:.infinity).contentShape(Rectangle())
-            }
-            HStack(spacing:6) {
-                ForEach(group.rows.prefix(4)) { row in
-                    Button { open(row) } label: {
-                        ImportThumbnail(row:row,demo:demo,staged:staged,cache:cache).frame(width:75,height:54)
-                            .overlay {
-                                if group.rows.count > 4 && row.id == group.rows[3].id {
-                                    RoundedRectangle(cornerRadius:7).fill(.black.opacity(0.62))
-                                    Text("+\(group.rows.count - 4)").font(.system(size:14,weight:.semibold))
-                                }
+        ZStack(alignment:.topTrailing) {
+            Button(action:selectable ? toggle : inspect) {
+                ImportThumbnail(row:row,demo:demo,staged:staged,cache:cache)
+                    .overlay { if editing && !row.allowed { Color.black.opacity(0.18) } }
+                    .overlay(alignment:.topLeading) {
+                        if let symbol = row.mediaSymbol {
+                            Image(systemName:symbol).font(.system(size:13,weight:.semibold))
+                                .foregroundStyle(.white).shadow(color:.black,radius:2).padding(10)
+                        }
+                    }
+                    .overlay(alignment:.bottomLeading) {
+                        if hover, selected, let destination, let diskIndex {
+                            HStack(spacing:5) {
+                                Circle().fill(ImportDistribution.color(diskIndex,onPhoto:true)).frame(width:7,height:7)
+                                Text(destination).font(.system(size:11,weight:.medium)).foregroundStyle(.white)
+                                    .lineLimit(1).truncationMode(.middle)
                             }
-                    }.help(row.incoming.files[0].name).accessibilityLabel("查看 "+row.incoming.files[0].name)
-                }
+                            .padding(.vertical,3).padding(.horizontal,7)
+                            .background(.black.opacity(0.72),in:Capsule()).padding(.leading,8).padding(.bottom,8)
+                            .padding(.trailing,35).allowsHitTesting(false)
+                        } else if let label = row.gridLabel {
+                            Text(label).font(.system(size:11,weight:.medium)).foregroundStyle(.white)
+                                .padding(.vertical,3).padding(.horizontal,7)
+                                .background(.black.opacity(0.62),in:Capsule()).padding(8)
+                        }
+                    }
+                    .overlay(alignment:.bottomTrailing) { if selectable { mark.padding(8) } }
+                    .clipShape(shape)
+                    .overlay { shape.strokeBorder(.white.opacity(hover ? 0.62 : 0.1),lineWidth:hover ? 1.5 : 1) }
+                    .contentShape(shape)
             }
-            Button { open(group.rows[0]) } label: {
-                HStack(spacing:6) {
-                    Text(editable ? "调整" : "查看")
-                    Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold))
-                }.font(.system(size:12,weight:.medium))
-                    .foregroundStyle(hover || editable ? Color.accentInk : Color.muted)
-                    .frame(width:56,height:54,alignment:.trailing).contentShape(Rectangle())
-            }.accessibilityLabel((editable ? "调整" : "查看")+group.headline)
-        }.buttonStyle(.plain).padding(.horizontal,18).frame(height:84)
-            .background(hover ? Color.white.opacity(0.032) : Color.clear)
+            .accessibilityLabel(name+"，"+(row.previousDeletion == nil ? ImportCategory(row).title : "曾彻底删除")+(destination.map { "，"+$0 } ?? ""))
+            .accessibilityValue(selectable ? (selected ? "已选中" : "未选中") : "仅查看")
+            .accessibilityAction(named:"查看详情") { inspect() }
+            .help(name+(destination.map { " · "+$0 } ?? "")+" · "+row.explanation)
+            if hover && selectable {
+                Button(action:inspect) {
+                    Image(systemName:"arrow.up.left.and.arrow.down.right").font(.system(size:12,weight:.semibold))
+                        .foregroundStyle(.white).frame(width:26,height:26)
+                        .background(.black.opacity(0.56),in:Circle()).contentShape(Circle())
+                }.padding(6).help("放大并查看详情").accessibilityLabel("放大并查看详情")
+            }
+        }.buttonStyle(.plain)
             .onHover { hover = $0 }
+            .contextMenu { Button("查看详情",action:inspect) }
+    }
+
+    private var mark:some View {
+        Circle().fill(selected ? ImportDistribution.color(diskIndex ?? 0,onPhoto:true) : .black.opacity(0.35))
+            .overlay {
+                if selected {
+                    Image(systemName:"checkmark").font(.system(size:11,weight:.bold)).foregroundStyle(.black)
+                } else { Circle().strokeBorder(.white,lineWidth:1.5) }
+            }.frame(width:21,height:21).shadow(color:.black.opacity(0.36),radius:2,y:1)
     }
 }

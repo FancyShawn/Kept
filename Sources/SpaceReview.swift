@@ -1,165 +1,101 @@
 import SwiftUI
 
+// The storage table already shows per-group coverage and links to missing files.
 struct SpaceReview:View {
     @ObservedObject var m:Model
-    @State private var detailYear:Int?
+    let optimize:()->Void
+    let showDetail:(Int)->Void
+    @State private var macFree:Int?
+
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            if let settings = m.cat.hotSettings {
+                HStack(spacing:12) {
+                    if let macFree {
+                        Text("Mac 可用 "+sizeText(Int64(macFree))).font(.headline).monospacedDigit()
+                    }
+                    if !settings.diskIDs.isEmpty {
+                        Text("空间不足时，可将较早的原件迁到移动硬盘。").font(.callout).foregroundStyle(Color.muted)
+                        Spacer()
+                        Button("优化存储空间",action:optimize).buttonStyle(ActionStyle())
+                    }
+                }
+                .task(id:m.cat.current.revision) {
+                    // Only read the local app volume. Opening this view never probes backup targets.
+                    macFree = try? m.store.root.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                }
+            }
+            if m.cat.hasBackupTarget {
+                annualReview
+            } else {
+                Text("校验两份独立的全量备份后，可估算哪些过期副本能释放空间。")
+                    .font(.callout).foregroundStyle(Color.muted).frame(maxWidth:.infinity,alignment:.leading)
+            }
+        }.disabled(m.busy || m.importWorking)
+    }
+
+    private var annualReview:some View {
+        let now = m.current
+        let grouped = Dictionary(grouping:m.all.filter { $0.deleted == nil },by:\.year)
+        let years = grouped.keys.sorted(by:>).map { ReviewYear($0,grouped[$0] ?? [],now) }
+        let bytes = years.reduce(0){ $0+$1.bytes }
+        return VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("按年核对").font(.headline)
+                Spacer()
+                if bytes > 0 {
+                    Text("预计可释放 "+sizeText(bytes))
+                        .font(.headline).foregroundStyle(Color.accentInk)
+                }
+            }
+            if years.isEmpty {
+                Text("导入素材后，可按年份核对备份。").foregroundStyle(Color.muted)
+            } else {
+                VStack(spacing:0) {
+                    ForEach(years) { year in
+                        if year.id != years.first?.id { Divider() }
+                        HStack(spacing:12) {
+                            Button(year.name) {
+                                m.go(.all)
+                                m.year = year.id == 0 ? -1 : year.id
+                            }.foregroundStyle(Color.accentInk).frame(width:86,alignment:.leading).help("在图库中查看")
+                            Text("\(year.items.count) 项").monospacedDigit().foregroundStyle(Color.muted)
+                            Spacer()
+                            Text(year.summary).lineLimit(1).help(year.summary)
+                            Button { showDetail(year.id) } label:{
+                                HStack(spacing:4) {
+                                    Text("明细")
+                                    Image(systemName:"chevron.right").font(.caption)
+                                }.foregroundStyle(Color.accentInk).frame(height:42).contentShape(Rectangle())
+                            }.accessibilityLabel(year.name+"明细")
+                        }.padding(.horizontal,18)
+                    }
+                }.background(Color.shelf,in:RoundedRectangle(cornerRadius:14))
+                    .overlay { RoundedRectangle(cornerRadius:14).strokeBorder(Color.edge) }
+                Text(m.cat.windowSummary).font(.callout).foregroundStyle(Color.muted)
+                    .fixedSize(horizontal:false,vertical:true)
+            }
+            if m.cat.sources.contains(where:{ $0.medium == .phone }),
+               m.cat.sources.contains(where:{ $0.medium == .network }) {
+                Label("手机备份与文件归档若在同一台 NAS 上，只算一处独立备份。",systemImage:"info.circle")
+                    .font(.callout).foregroundStyle(Color.muted)
+            }
+        }
+    }
+}
+
+struct YearReviewDetails:View {
+    @ObservedObject var m:Model
+    let detailYear:Int
     @State private var manual:Source?
+    @Environment(\.dismiss) private var dismiss
 
     var body:some View {
         let now = m.current
-        let assets = m.all.filter { $0.deleted == nil }
-        let years = Dictionary(grouping:assets,by:\.year)
-        VStack(alignment:.leading,spacing:12) {
-            if let year = detailYear, let items = years[year] {
-                details(ReviewYear(year,items,now),now)
-            } else {
-                overview(assets,years.keys.sorted(by:>).map { ReviewYear($0,years[$0] ?? [],now) },now)
-            }
-            Divider()
-            Label(m.demo ? "演示库 · 模拟释放只更新演示记录，可在素材详情撤销。" :
-                "按本机索引估算。请先复核原件、独立备份和管理快照。这里不会移动或删除文件。",
-                systemImage:m.demo ? "play.circle" : "lock")
-                .font(.callout).foregroundStyle(m.demo ? Color.warn : Color.muted)
-        }
-        .frame(height:460)
-        .sheet(item:$manual) { source in ManualSyncPanel(m:m,source:source,initialYear:detailYear) }
-    }
-
-    private func overview(_ assets:[Asset],_ years:[ReviewYear],_ now:Int) -> some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:10) {
-                HStack {
-                    Text("备份覆盖 · \(assets.count) 项").font(.headline)
-                    Spacer()
-                    Text("只统计图库已有的素材。仅有文件清单的副本待核实。")
-                        .font(.callout).foregroundStyle(Color.muted)
-                }
-                VStack(spacing:0) {
-                    ForEach(m.cat.groups) { group in
-                        if group.id != m.cat.groups.first?.id { Divider() }
-                        coverage(group,GroupCoverage(group,assets:assets,year:now),now)
-                    }
-                }.background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-                if m.cat.groups.contains(where:{ $0.scope == .phone || $0.medium == .phone }),
-                   m.cat.groups.contains(where:{ $0.medium == .network && $0.scope != .phone }) {
-                    Label("手机备份与文件归档若在同一台 NAS 上，只算一处独立备份。",systemImage:"info.circle")
-                        .font(.callout).foregroundStyle(Color.muted)
-                }
-                HStack {
-                    Text("按年核对").font(.headline)
-                    Spacer()
-                    Text("预计可释放 "+sizeText(years.reduce(0){ $0+$1.bytes }))
-                        .font(.headline).foregroundStyle(Color.accentInk)
-                }.padding(.top,6)
-                Text(m.cat.windowSummary).font(.callout).foregroundStyle(Color.muted)
-                    .fixedSize(horizontal:false,vertical:true)
-                if years.isEmpty {
-                    Text("导入素材后，可按年份查看保留原因和空间估算。")
-                        .frame(maxWidth:.infinity,minHeight:60).foregroundStyle(Color.muted)
-                } else {
-                    VStack(spacing:0) {
-                        ForEach(years) { year in
-                            if year.id != years.first?.id { Divider() }
-                            HStack(spacing:12) {
-                                Button(year.name) { locate(year.id) }.foregroundStyle(Color.accentInk)
-                                    .frame(width:76,alignment:.leading).help("在图库中查看")
-                                Text("\(year.items.count) 项").monospacedDigit().foregroundStyle(Color.muted)
-                                Spacer()
-                                Text(year.summary).lineLimit(1).help(year.summary)
-                                Button { detailYear = year.id } label:{
-                                    HStack(spacing:4) {
-                                        Text("明细")
-                                        Image(systemName:"chevron.right").font(.caption)
-                                    }.foregroundStyle(Color.accentInk).frame(height:36).contentShape(Rectangle())
-                                }
-                            }.padding(.horizontal,12)
-                        }
-                    }.background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-                }
-            }.padding(.trailing,6)
-        }
-    }
-
-    private func coverage(_ group:StorageGroup,_ count:GroupCoverage,_ now:Int) -> some View {
-        let sources = m.cat.sources.filter { $0.groupID == group.id }
-        let remote = sources.filter(\.remote)
-        let date = lastCheck(sources)
-        let issues = [(BackupGap.missing,count.missing),(.unknown,count.unknown),(.listed,count.listed)]
-        return HStack(spacing:12) {
-            Image(systemName:group.medium.icon).foregroundStyle(group.tier.tint).frame(width:20)
-            VStack(alignment:.leading,spacing:3) {
-                Text(group.name).fontWeight(.medium)
-                Text(group.summary(now)).font(.caption).foregroundStyle(Color.muted)
-            }.frame(width:158,alignment:.leading).help(group.name+" · "+group.summary(now))
-            VStack(alignment:.leading,spacing:5) {
-                if let percent = count.verifiedPercent {
-                    Text("\(percent)%  ·  \(count.complete)/\(count.total)").monospacedDigit()
-                    GeometryReader { geo in
-                        Capsule().fill(Color.edge).overlay(alignment:.leading) {
-                            Capsule().fill(Color.accentInk).frame(width:geo.size.width*CGFloat(count.complete)/CGFloat(count.total))
-                        }
-                    }.frame(height:4)
-                } else {
-                    Text(group.scope == .optional ? "仅记录" : count.total == 0 ? "暂无适用素材" : "未核实")
-                        .foregroundStyle(Color.muted)
-                }
-            }.frame(width:135,alignment:.leading)
-            VStack(alignment:.leading,spacing:3) {
-                Text(date).foregroundStyle(Color.muted).help(date)
-                if count.total > count.complete {
-                    HStack(spacing:7) {
-                        ForEach(issues.indices,id:\.self) { index in
-                            let (gap,n) = issues[index]
-                            if n > 0 {
-                                Button((gap == .listed ? "仅清单" : gap.rawValue)+" \(n)") {
-                                    m.go(.needs)
-                                    m.groupFilter = (group.id,gap)
-                                    m.panel = nil
-                                }.foregroundStyle(gap == .missing ? Color.warn : gap == .listed ? Color.cyan : Coverage.unknown.color)
-                            }
-                        }
-                    }.minimumScaleFactor(0.8)
-                }
-            }.font(.caption).frame(maxWidth:.infinity,alignment:.leading)
-            Group {
-                if remote.count == 1, let source = remote.first {
-                    Button(source.latestManual == nil ? "手动同步" : "继续核对") { manual = source }
-                } else if !remote.isEmpty {
-                    Menu("手动同步") {
-                        ForEach(remote) { source in Button(source.name) { manual = source } }
-                    }
-                } else {
-                    Button(sources.isEmpty ? "配置位置" : "管理位置") {
-                        m.go(.all)
-                        m.expandedGroups.insert(group.id)
-                        m.managing = true
-                        m.panel = nil
-                    }
-                }
-            }.disabled(m.busy).foregroundStyle(Color.accentInk)
-        }.lineLimit(1).frame(height:46).padding(.horizontal,12)
-    }
-
-    private func lastCheck(_ sources:[Source]) -> String {
-        if m.demo { return "演示记录" }
-        if sources.isEmpty { return "未接入" }
-        let dates = sources.filter(\.verifiedIndex).compactMap(\.lastCheck)
-        if let date = dates.min() {
-            return (dates.count > 1 ? "最早校验 " : "上次校验 ")+date.formatted(date:.numeric,time:.omitted)
-        }
-        let lists = sources.flatMap { source in
-            (source.annualChecks ?? [:]).keys.compactMap { source.activeManual($0)?.currentReceipt?.date }
-        } + sources.compactMap { $0.inventory?.date }
-        if let date = lists.max() { return "清单 "+date.formatted(date:.numeric,time:.omitted) }
-        return sources.contains(where:{ $0.latestManual != nil }) ? "手动同步待复核" : "尚未盘点"
-    }
-
-    private func details(_ year:ReviewYear,_ now:Int) -> some View {
+        let year = ReviewYear(detailYear,m.all.filter { $0.deleted == nil && $0.year == detailYear },now)
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Button { detailYear = nil } label:{ Label("返回",systemImage:"chevron.left") }
-                    .foregroundStyle(Color.accentInk)
-                Text(year.name+" · \(year.items.count) 项").font(.headline)
+                Text(year.name+" · \(year.items.count) 项").font(.title2.bold())
                 Spacer()
                 Group {
                     let targets = m.cat.sources.filter { source in
@@ -179,11 +115,16 @@ struct SpaceReview:View {
                     Button("模拟释放 \(year.candidates.count) 项") { m.release(year.candidates) }
                         .buttonStyle(ActionStyle(primary:true)).disabled(m.busy)
                 }
+                Button { dismiss() } label:{
+                    Image(systemName:"xmark.circle.fill").font(.system(size:19)).foregroundStyle(Color.muted)
+                }.keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
             }
             HStack {
                 Text(year.summary)
                 Spacer()
-                Text("预计可释放 "+sizeText(year.bytes)).foregroundStyle(Color.accentInk)
+                if year.bytes > 0 {
+                    Text("预计可释放 "+sizeText(year.bytes)).foregroundStyle(Color.accentInk)
+                }
             }
             ScrollView {
                 LazyVStack(spacing:0) {
@@ -208,7 +149,12 @@ struct SpaceReview:View {
                     }
                 }.padding(.horizontal,10)
             }.background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-        }
+            Label(m.demo ? "仅模拟释放，不会改动个人库。" : "空间估算仅供参考。请先复核原件和独立备份，这里不会移动或删除文件。",
+                  systemImage:m.demo ? "play.circle" : "lock")
+                .font(.callout).foregroundStyle(Color.muted)
+        }.padding(24).frame(width:718,height:510).background(Color.shelf)
+            .buttonStyle(.plain).tint(.accentInk)
+            .sheet(item:$manual) { source in ManualSyncPanel(m:m,source:source,initialYear:detailYear) }
     }
 
     private func reason(_ asset:Asset,_ now:Int) -> String {
@@ -236,7 +182,7 @@ struct SpaceReview:View {
         m.go(.all)
         m.year = year == 0 ? -1 : year
         m.selected = id
-        m.panel = nil
+        dismiss()
     }
 }
 

@@ -31,4 +31,20 @@ struct HotProposal:Identifiable {
     }
 
     func plan(_ balance:Bool) -> HotDistribution { balance ? smart : direct ?? smart }
+
+    func movedYears(_ rows:[ImportRow]) -> String {
+        let years = session.catalog.current.yearOverrides ?? [:]
+        let values = rows.compactMap { years[$0.incoming.id] ?? Int($0.incoming.day.prefix(4)) }
+        guard let first = values.min(), let last = values.max() else { return "" }
+        return (first == last ? String(first) : "\(first)–\(last)")+" 年 · "
+    }
+
+    // The preview and inspector must use the same destination-specific file
+    // names as the writer, including after opting out of a migration.
+    func placement(_ id:UUID,balance:Bool) -> (index:Int,target:HotTarget,row:ImportRow)? {
+        guard let key = plan(balance).destinations[id],
+              let index = session.targets.firstIndex(where:{ $0.id == key }),
+              let row = session.choices[id]?[key] else { return nil }
+        return (index,session.targets[index],row)
+    }
 }

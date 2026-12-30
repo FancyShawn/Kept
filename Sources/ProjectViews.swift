@@ -114,6 +114,7 @@ struct ProjectNavigation:View {
                    selected:browsing && m.projectID == nil && m.year == year,
                    extra:String(counts.years[year,default:0])) {
             if !browsing || m.projectID != nil { m.go(.all) }
+            m.panel = nil
             m.year = year
             m.selected = nil
         }

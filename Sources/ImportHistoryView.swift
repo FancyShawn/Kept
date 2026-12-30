@@ -1,5 +1,28 @@
 import SwiftUI
 
+struct ImportNoticeView:View {
+    @ObservedObject var m:Model
+    let notice:Model.ImportNotice
+
+    var body:some View {
+        HStack(spacing:14) {
+            Text((m.demo ? "演示库 · " : "") + (notice.withdrawn ? "已撤回" : (notice.restored ? "已恢复" : "已导入")) + " \(notice.count) 项")
+                .monospacedDigit()
+            Button(notice.withdrawn ? "恢复" : "撤回") { m.toggleImported(notice) }
+                .fontWeight(.semibold).foregroundStyle(Color.accentInk)
+                .help(notice.withdrawn ? "恢复本批素材在图库中的显示" : "从图库隐藏本批素材，保留文件")
+                .disabled(m.busy || m.importWorking)
+            Button { m.dismissImportNotice() } label:{
+                Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
+                    .foregroundStyle(.secondary).frame(width:22,height:22).contentShape(Rectangle())
+            }.accessibilityLabel("关闭导入提示")
+        }.buttonStyle(.plain).padding(.leading,18).padding(.trailing,10).padding(.vertical,10)
+            .background(.regularMaterial,in:Capsule())
+            .overlay { Capsule().strokeBorder(Color.edge).allowsHitTesting(false) }
+            .shadow(color:.black.opacity(0.2),radius:8,y:3)
+    }
+}
+
 struct BatchAction:View {
     @ObservedObject var m:Model
     let entry:BatchEntry
@@ -12,7 +35,10 @@ struct BatchAction:View {
             .alert(action+"？",isPresented:$confirming) {
                 Button("取消",role:.cancel) {}
                 Button(entry.withdrawn ? "恢复导入" : "撤回导入") {
-                    do { try m.setBatch(entry.id,withdrawn:!entry.withdrawn) }
+                    do {
+                        try m.setBatch(entry.id,withdrawn:!entry.withdrawn)
+                        if m.importNotice?.batchID == entry.id { m.dismissImportNotice() }
+                    }
                     catch { failure = error.localizedDescription }
                 }
             } message: {
@@ -55,7 +81,7 @@ struct ImportHistoryView:View {
                 Text("撤回后本批素材从图库隐藏，文件仍留在原处，可随时恢复。")
                     .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
             }
-        }.padding(24).frame(width:640).background(Color.shelf).tint(.accentInk).preferredColorScheme(.dark)
+        }.padding(24).frame(width:640).background(Color.shelf).tint(.accentInk)
     }
     private func historyRow(_ entry:BatchEntry) -> some View {
         return HStack(spacing:16) {
@@ -67,7 +93,7 @@ struct ImportHistoryView:View {
                 Text(entry.summary).foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled).help(entry.target)
                 HStack {
-                    Text("写入 \(entry.fileCount) 个文件 · 完成 \(entry.completed) 项")
+                    Text("本批 \(entry.fileCount) 个文件 · 完成 \(entry.completed) 项")
                     if let project = m.cat.projects.first(where:{ $0.id == entry.projectID }) {
                         Text(project.name).lineLimit(1).foregroundStyle(Color.accentInk)
                     }

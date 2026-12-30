@@ -59,6 +59,13 @@ func exerciseHotStorage(_ root:URL) async throws {
         let balance = scenario != .incomingOnly
         let proposal = HotProposal(session:session,ids:ids)
         precondition(proposal.needsReview && proposal.smart.moveCount == 1 && proposal.direct?.moveCount == 0)
+        let smart = proposal.placement(ids.first!,balance:true)
+        let direct = proposal.placement(ids.first!,balance:false)
+        precondition(smart?.target.id == mac.id && smart?.index == 0)
+        precondition(direct?.target.id == hd1.id && direct?.index == 1)
+        precondition(proposal.movedYears(proposal.smart.moves[hd1.id] ?? []) == "2022 年 · ")
+        precondition(smart?.row.writes.first?.relative == proposal.smart.incoming[mac.id]?.first?.writes.first?.relative)
+        precondition(proposal.placement(UUID(),balance:true) == nil)
         let plan = proposal.plan(balance)
         let target = balance ? mac : hd1
         precondition(ids.count == 1 && plan.unplaced.isEmpty && plan.moveCount == (balance ? 1 : 0))

@@ -1,7 +1,7 @@
 import Foundation
 
 enum ImportClass:Hashable {
-    case fresh, fill, duplicate, replica, review, removed
+    case fresh, fill, restore, duplicate, replica, review, removed
 }
 struct Addition {
     let part: Component
@@ -19,9 +19,11 @@ struct ImportRow: Identifiable {
     let detail: String
     var anchor: CopyInfo?
     var writes: [Addition] = []
+    var restores: [Component] = []
+    var previousDeletion:Date?
     var bytes: Int64 { writes.reduce(0) { $0 + $1.part.size } }
-    var recommended: Bool { kind == .fresh || kind == .fill }
-    var allowed: Bool { !writes.isEmpty }
+    var recommended: Bool { previousDeletion == nil && (kind == .fresh || kind == .fill || kind == .restore) }
+    var allowed: Bool { !writes.isEmpty || (kind == .restore && !restores.isEmpty) }
     var extensions: String { writes.map(\.part.ext).joined(separator:" + ") }
 }
 
@@ -45,7 +47,16 @@ struct ImportPlan {
         selectedProject = project
         var planner = Planner(target:destination,library:library,project:project)
         let skipped = (destination.folderRules ?? [:]).compactMap { $0.value == .skip ? $0.key.lowercased()+"/" : nil }
-        self.rows = planner.build(input.copies).map { row in
+        var purged = [String:Date]()
+        for (id,record) in library.current.purgeHistory ?? [:] where record.reimported == nil {
+            purged[id] = record.date
+            if let motion = record.motion { purged[motion] = max(purged[motion] ?? .distantPast,record.date) }
+        }
+        self.rows = planner.build(input.copies).map { original in
+            var row = original
+            if row.allowed {
+                row.previousDeletion = row.incoming.files.compactMap { purged[$0.hash] }.max()
+            }
             guard !skipped.isEmpty, row.writes.contains(where:{ write in
                 let relative = write.relative.lowercased()
                 return skipped.contains { relative.hasPrefix($0) || write.part.file.lowercased().hasPrefix($0) }
@@ -56,7 +67,7 @@ struct ImportPlan {
 
     func simulatedResult(_ ids: Set<UUID>) -> Source {
         var result = destination
-        for row in rows where ids.contains(row.id) && row.allowed {
+        for row in rows where ids.contains(row.id) && !row.writes.isEmpty {
             let files = row.writes.map(\.output)
             if let anchor = row.anchor, let index = result.copies.firstIndex(where:{ $0.primary == anchor.primary }) {
                 result.copies[index].files += files
@@ -87,6 +98,14 @@ struct ImportPlan {
             if index == 1 { parts[0].file = "旅行/湖边的船.JPG" }
             src.copies.append(CopyInfo(day:item.day,place:item.place,files:parts))
         }
+        let purged = library.current.suppressedIDs.subtracting(src.copies.map(\.id))
+        if !purged.isEmpty {
+            var examples = Catalog.example(year:year)
+            examples.addDemoScenes(year:year)
+            for item in examples.assets() where purged.contains(item.id) {
+                src.copies.append(CopyInfo(day:item.day,place:item.place,files:item.files))
+            }
+        }
         return ImportPlan(input:src,destination:target,library:library,project:project)
     }
 }
@@ -105,11 +124,13 @@ private struct Planner {
     let present: Set<String>
     let known: Set<String>
     let deleted: Set<String>
+    let hidden: Set<ImportFile>
     var occupied: Set<String>
 
     init(target:Source, library:Catalog,project:MediaProject?) {
         archive = library.archiveRule(target)
         self.target = target
+        hidden = target.withdrawnFiles
         selectedProject = project
         projects = library.projects
         var knownProjects = [String:String]()
@@ -152,15 +173,27 @@ private struct Planner {
                     } else { best.files.append(part) }
                 }
             }
+            // A deletion applies to every export of this original, even if a
+            // second copy has different sidecars or another filename.
+            if deleted.contains(best.id) {
+                rows += group.map { ImportRow(incoming:$0,kind:.removed,detail:"保留全局删除标记") }
+                continue
+            }
             let first = conflict ? ImportRow(incoming:best,kind:.review,detail:"本批次含不同版本的同类组件") : classify(best)
             rows.append(first)
             for extra in group.dropFirst() {
-                rows.append(ImportRow(incoming:extra,kind:conflict ? .review : .duplicate,
-                    detail:conflict ? "同一主文件的组件内容冲突" : "批内重复 · 已归入 "+best.files[0].name))
+                if first.kind == .removed {
+                    rows.append(ImportRow(incoming:extra,kind:.removed,detail:first.detail,anchor:first.anchor))
+                } else {
+                    rows.append(ImportRow(incoming:extra,kind:conflict ? .review : .duplicate,
+                        detail:conflict ? "同一主文件的组件内容冲突" : "批内重复 · 已归入 "+best.files[0].name))
+                }
             }
         }
         // Never allow two independently selectable rows to write to the same resource.
-        let owners = Dictionary(grouping:rows.flatMap { row in row.writes.map { ($0.relative.lowercased(),row.id) } },by:{ $0.0 })
+        let owners = Dictionary(grouping:rows.flatMap { row in
+            (row.writes.map(\.relative) + row.restores.map(\.file)).map { ($0.lowercased(),row.id) }
+        },by:{ $0.0 })
         let contested = Set(owners.values.filter { $0.count > 1 }.flatMap { $0.map { $0.1 } })
         return rows.map { contested.contains($0.id) ? ImportRow(incoming:$0.incoming,kind:.review,detail:"多项指向同一目标，请分批核对") : $0 }
     }
@@ -181,9 +214,32 @@ private struct Planner {
         if c.uncertain && !sameNamePair { return stop("有多个同名文件，无法确定组件关系") }
 
         let existing = main.ext == "XMP" ? [] : (primary[c.id] ?? [])
-        if let full = existing.first(where:{ target in
-            c.files.allSatisfy { part in target.files.contains { $0.hash == part.hash } }
-        }) { return stop("目标已包含全部文件",.duplicate,full) }
+        // A physical match may be absent from the catalog after an undo.
+        // Use the target paths (the export can have been renamed), and only
+        // claim components present in this input and hidden by a prior import.
+        func hiddenParts(_ copy:CopyInfo) -> [Component] {
+            copy.files.filter { file in
+                hidden.contains(ImportFile(file)) && c.files.contains { $0.hash == file.hash }
+            }
+        }
+        func matching(_ copy:CopyInfo) -> ImportRow {
+            let parts = hiddenParts(copy)
+            guard !parts.isEmpty else { return stop("目标已包含全部文件",.duplicate,copy) }
+            guard !deleted.contains(copy.id) else { return stop("该目标已标记删除",.removed,copy) }
+            if selectedProject?.excluded.contains(copy.id) == true {
+                return stop("已手动移出该项目，请先核对项目归属",.review,copy)
+            }
+            guard !target.excludesFile(copy.primary), !parts.contains(where:{ target.excludesFile($0.file) }),
+                  !hidden.contains(ImportFile(copy.files[0])) || parts.contains(where:{ $0.file == copy.primary }) else {
+                return stop("主文件已排除或撤回，请核对原导入记录。",.review,copy)
+            }
+            return ImportRow(incoming:c,kind:.restore,detail:"曾撤回，恢复到图库即可，无需再次复制。",anchor:copy,restores:parts)
+        }
+        let matches = existing.filter { copy in
+            c.files.allSatisfy { part in copy.files.contains { $0.hash == part.hash } }
+        }
+        if let visible = matches.first(where:{ hiddenParts($0).isEmpty }) { return matching(visible) }
+        if matches.count == 1 { return matching(matches[0]) }
         if main.ext == "MOV" && c.files.count == 1 && present.contains(c.id) {
             return stop("MOV 已在目标中",.duplicate)
         }
@@ -248,9 +304,16 @@ private struct Planner {
                 }
                 additions.append(Addition(part:part,relative:base+"."+(part.file as NSString).pathExtension))
             }
-            if additions.isEmpty { return stop("组件已存在",.duplicate,target) }
+            if additions.isEmpty { return matching(target) }
+            let restore = hiddenParts(target)
+            if hidden.contains(ImportFile(target.files[0])) && !restore.contains(where:{ $0.file == target.primary }) {
+                return stop("主文件已撤回，请一并选择主文件。",.review,target)
+            }
+            if self.target.excludesFile(target.primary) || restore.contains(where:{ self.target.excludesFile($0.file) }) {
+                return stop("目标子目录已排除。",.review,target)
+            }
             let message = manual ? "仅有文件名或配对信息不齐，请逐项确认" : "保留原件，沿用目标文件名"
-            return ImportRow(incoming:c,kind:manual ? .review : .fill,detail:message,anchor:target,writes:additions)
+            return ImportRow(incoming:c,kind:manual ? .review : .fill,detail:message,anchor:target,writes:additions,restores:restore)
         }
         if main.ext == "XMP" { return stop("未找到可关联的主文件") }
         if main.ext == "MOV" && main.liveID != nil { return stop("实况视频缺少可配对的静态照片") }

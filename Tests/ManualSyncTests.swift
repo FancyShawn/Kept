@@ -28,6 +28,8 @@ func exerciseManualSync(_ root:URL) throws {
         catalog.sources[1] = target
     }
     precondition(plan().files.count == 3 && plan().bytes == 9 && plan().step == 1)
+    let direct = try plan().updating(.receipt(Inventory(date:Date(),origin:"新清单",files:plan().files.map { .init(path:$0.path,size:$0.size) })))
+    precondition(direct.currentReceipt?.files.count == 3 && direct.transferred == nil)
     try apply(.prepare)
     precondition(plan().step == 2 && plan().rows.allSatisfy { $0.state == .pending })
     try apply(.transfer)

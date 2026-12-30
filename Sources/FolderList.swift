@@ -119,7 +119,7 @@ struct FolderList:View {
                     }
                 }.font(.caption)
             }.frame(maxWidth:.infinity,alignment:.leading)
-            if m.cat.photoLibrary && s.inventory == nil {
+            if m.cat.photoLibrary && !s.isApplePhotos && s.inventory == nil {
                 Button("归属…") { m.proposed = s }
                     .foregroundStyle(Color.accentInk).disabled(m.busy || m.importWorking)
                     .help("调整年份、项目及排除规则，使用本机索引")

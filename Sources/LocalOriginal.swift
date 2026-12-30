@@ -105,7 +105,13 @@ struct LocalOriginal {
         return true
     }
 
-    private static func file(_ component:Component,at source:Source,catalog:Catalog,mounts:PreviewMounts) -> URL? {
+    private static func file(_ component:Component,at location:Location,catalog:Catalog,mounts:PreviewMounts) -> URL? {
+        let source = location.source
+        if source.isApplePhotos {
+            guard !Task.isCancelled, let mounted = source.mountedPhotos(MountedDisk.list(mounts)),
+                  let package = try? ApplePackage(mounted) else { return nil }
+            return package.original(component,copy:location.copy)
+        }
         let path = source.path+"/"+component.file
         guard !component.file.hasPrefix("/"), !Task.isCancelled,
               catalog.canPreviewDisk(source,mounts:mounts),
@@ -149,7 +155,7 @@ struct LocalOriginal {
             for (rank,loc) in choices {
                 guard !Task.isCancelled else { return Self() }
                 guard let main = loc.copy.files.first, main.hash == item.id, ScannerEngine.images.contains(main.ext),
-                      let url = file(main,at:loc.source,catalog:catalog,mounts:mounts),
+                      let url = file(main,at:loc,catalog:catalog,mounts:mounts),
                       let image = decode(url,limit:limit) else { continue }
                 result.still = image
                 result.stillLabel = rank == 0 ? "Mac 原片" : "硬盘原片"
@@ -160,7 +166,7 @@ struct LocalOriginal {
             for (rank,loc) in choices {
                 guard !Task.isCancelled else { return Self() }
                 guard let movie = loc.copy.files.first(where:{ $0.hash == hash && ScannerEngine.movies.contains($0.ext) }),
-                      let url = file(movie,at:loc.source,catalog:catalog,mounts:mounts) else { continue }
+                      let url = file(movie,at:loc,catalog:catalog,mounts:mounts) else { continue }
                 let asset = AVURLAsset(url:url,options:[AVURLAssetReferenceRestrictionsKey:AVAssetReferenceRestrictions.forbidAll.rawValue])
                 guard (try? await asset.load(.isPlayable)) == true,
                       let tracks = try? await asset.loadTracks(withMediaType:.video), !tracks.isEmpty else { continue }

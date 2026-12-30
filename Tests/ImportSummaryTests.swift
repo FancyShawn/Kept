@@ -61,18 +61,41 @@ func exerciseImportSummary() {
     print("PASS · elective replicas and manually approved rows count separately from new material and removed rows")
 
     let groups = ImportSection.make(rows,selected:recommended,report:nil)
-    precondition(groups.map(\.id) == [.included,.skipped] && groups.map(\.count) == [4,5])
-    precondition(groups[0].groups.map(\.category) == [.fresh,.fill])
-    precondition(groups[1].groups.map(\.category) == [.duplicate,.blocked])
-    let conflict = groups[1].groups[1].rows[0]
+    precondition(groups.map(\.id) == [.duplicates,.suggested,.skipped] && groups.map { $0.rows.count } == [4,4,1])
+    precondition(groups[1].rows.map(\.id) == rows.filter(\.recommended).map(\.id))
+    let conflict = groups[2].rows.first { ImportCategory($0) == .blocked }!
+    precondition(groups[0].rows.allSatisfy { ImportCategory($0) == .duplicate })
     let edited = ImportSection.make(rows,selected:[one.id,conflict.id],report:nil)
-    precondition(edited.map(\.count) == [1,8] && edited[0].groups[0].rows[0].id == one.id)
+    precondition(edited.map { $0.rows.map(\.id) } == groups.map { $0.rows.map(\.id) })
     let split = ImportSection.make(optional+[conflict],selected:[],report:nil)
-    precondition(split.count == 1 && split[0].groups.map(\.category) == [.replica,.manual,.blocked,.removed])
+    precondition(split.map(\.id) == [.deleted,.optional,.skipped])
+    precondition(split[0].rows.map(ImportCategory.init) == [.removed])
+    precondition(split[1].rows.map(ImportCategory.init) == [.replica,.manual])
+    precondition(split[2].rows.map(ImportCategory.init) == [.blocked])
     let cancelled = ImportReport(finished:[one.id],errors:[originals[0].id:"硬盘已断开"],cancelled:true)
     let partial = ImportSection.make(rows,selected:recommended,report:cancelled)
-    precondition(partial.map(\.id) == [.completed,.failed,.pending,.skipped] && partial.map(\.count) == [1,1,2,5])
-    let partition = partial.flatMap(\.groups).flatMap(\.rows).map(\.id)
+    precondition(partial.map(\.id) == [.completed,.failed,.pending,.skipped] && partial.map { $0.rows.count } == [1,1,2,5])
+    let partition = partial.flatMap(\.rows).map(\.id)
     precondition(Set(partition) == Set(rows.map(\.id)) && partition.count == rows.count)
-    print("PASS · preview groups separate conflicts from optional review, cancellation retains disjoint result groups")
+    print("PASS · import tiles stay in place, optional items stay separate and cancellation preserves disjoint results")
+
+    // A deleted photo must stay deleted even when it is in the same folder
+    // more than once, with a different name and a conflicting sidecar.
+    var marked = library
+    var input = plan.input
+    var first = one.incoming
+    var second = first
+    second.files[0].file = "renamed.jpg"
+    second.files[second.files.count-1].hash = "alternate-xmp"
+    marked.deleted[first.id] = Date()
+    first.files[0].file = "old.jpg"
+    input.copies = [originals[0].incoming,first,groups[0].rows[0].incoming,second]
+    let mixed = ImportPlan(input:input,destination:plan.destination,library:marked).rows
+    let sorted = ImportSection.make(mixed,selected:[],report:nil)
+    precondition(sorted.map(\.id) == [.duplicates,.deleted,.suggested])
+    precondition(sorted[1].rows.map(\.incoming.primary) == ["old.jpg","renamed.jpg"])
+    precondition(sorted[1].rows.allSatisfy { !$0.allowed && !$0.recommended })
+    let chosen = ImportSummary(rows:mixed,selected:Set(mixed.map(\.id)))
+    precondition(chosen.chosen.count == 1 && chosen.fresh == 1 && chosen.bytes == originals[0].bytes)
+    print("PASS · duplicates and explicit deletions stay above new photos, deleted copies and conflicts cannot be imported")
 }

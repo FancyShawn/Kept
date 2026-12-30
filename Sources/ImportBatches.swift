@@ -25,14 +25,19 @@ struct ImportBatch:Identifiable,Codable {
 extension Source {
     // Preserve the physical scan for deduplication, re-scans and reversible
     // indexing. For repeated writes to the same path/version, newest owns it.
-    var catalogView:Source {
-        let batches = self.batches ?? []
-        guard batches.contains(where:\.withdrawn) || folderRules?.values.contains(.skip) == true else { return self }
+    var withdrawnFiles:Set<ImportFile> {
+        guard let batches, batches.contains(where:\.withdrawn) else { return [] }
         var hidden = Set<ImportFile>()
         for batch in batches {
             if batch.withdrawn { hidden.formUnion(batch.files) }
             else { hidden.subtract(batch.files) }
         }
+        return hidden
+    }
+
+    var catalogView:Source {
+        let hidden = withdrawnFiles
+        guard !hidden.isEmpty || folderRules?.values.contains(.skip) == true else { return self }
         func visible(_ copy:CopyInfo) -> CopyInfo? {
             guard !excludesFile(copy.primary) else { return nil }
             var result = copy
@@ -55,7 +60,11 @@ extension Catalog {
     @discardableResult
     mutating func recordImport(plan:ImportPlan,report:ImportReport,destination:Source?,
                                projectID:UUID? = nil,operationID:UUID? = nil) throws -> ImportBatch {
-        guard photoLibrary, !report.written.isEmpty, report.written.count == report.files,
+        // Only take ownership of the files this operation actually put back.
+        // The old operation stays withdrawn, including its unselected siblings.
+        let restored = plan.rows.lazy.filter { report.finished.contains($0.id) }.flatMap { $0.restores.map(ImportFile.init) }
+        let ownership = report.written + restored
+        guard photoLibrary, !ownership.isEmpty, report.written.count == report.files,
               destination == nil || destination?.id == plan.destination.id else {
             throw CatalogError("无法匹配实际写入的文件与目标目录。")
         }
@@ -71,11 +80,13 @@ extension Catalog {
         }
         guard let i = sources.firstIndex(where:{ $0.id == id }) else { throw CatalogError("找不到导入目标。") }
         if destination == nil { sources[i].connected = false }
-        let batch = ImportBatch(input:plan.input.name,files:report.written,completed:report.finished.count,
+        let batch = ImportBatch(input:plan.input.name,files:ownership,completed:report.finished.count,
                                 incomplete:report.cancelled || !report.errors.isEmpty,indexed:destination != nil,
                                 projectID:projectID ?? plan.selectedProject?.id,operationID:operationID)
         if sources[i].batches == nil { sources[i].batches = [] }
         sources[i].batches?.append(batch)
+        let finished = plan.rows.filter { report.finished.contains($0.id) }
+        libraries[activeIndex].recordReimports(finished)
         rememberImport(from:plan.input,rows:plan.rows,completed:report.finished)
         return batch
     }

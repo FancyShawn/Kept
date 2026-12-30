@@ -28,9 +28,10 @@ struct WorkspaceCenter:View {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:230),spacing:14)],spacing:14) {
                         ForEach(m.cat.libraries) { library in libraryCard(library) }
                     }
+                    let managed = m.cat.mainLibrary.sources.filter { $0.isManagedOriginals && $0.deviceID == nil }
                     HStack {
                         Text("存储介质").font(.system(size:18,weight:.semibold))
-                        Text("\(m.cat.devices.count)").foregroundStyle(Color.muted)
+                        Text("\(managed.count + m.cat.devices.count)").foregroundStyle(Color.muted)
                         Spacer()
                         if !m.demo {
                             Button("读取身份…") { identify() }.buttonStyle(ActionStyle())
@@ -41,7 +42,7 @@ struct WorkspaceCenter:View {
                     Text(m.demo ? "演示区仅模拟关联。切换到个人库后，可在选定的根目录写入介质元数据。" :
                          "只有点击写入才会在根目录更新 \(DeviceMetadata.relativePath)。")
                         .foregroundStyle(Color.muted).font(.callout)
-                    if m.cat.devices.isEmpty {
+                    if m.cat.devices.isEmpty && managed.isEmpty {
                         VStack(spacing:13) {
                             Image(systemName:"externaldrive.badge.plus").font(.system(size:32)).foregroundStyle(Color.accentInk)
                             Text("登记你的第一块介质").font(.headline)
@@ -50,6 +51,19 @@ struct WorkspaceCenter:View {
                         }.padding(35).frame(maxWidth:.infinity).background(Color.shelf,in:RoundedRectangle(cornerRadius:13))
                     } else {
                         VStack(spacing:0) {
+                            ForEach(managed) { source in
+                                HStack(spacing:15) {
+                                    Image(systemName:(source.medium ?? .mac).icon).font(.system(size:19)).foregroundStyle(Color.accentInk)
+                                        .frame(width:39,height:39).background(Color.accentInk.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
+                                    VStack(alignment:.leading,spacing:6) {
+                                        Text(source.name).font(.system(size:14,weight:.semibold))
+                                        Text(m.cat.mainLibrary.name+" · 热存储").font(.callout).foregroundStyle(Color.muted)
+                                    }
+                                    Spacer()
+                                    Button("存储管理") { m.organizing = false; m.managing = true }.foregroundStyle(Color.accentInk)
+                                }.padding(15)
+                                if source.id != managed.last?.id || !m.cat.devices.isEmpty { Divider() }
+                            }
                             ForEach(m.cat.devices) { d in
                                 if d.id != m.cat.devices.first?.id { Divider() }
                                 deviceRow(d)
@@ -66,7 +80,7 @@ struct WorkspaceCenter:View {
             Divider()
             HStack {
                 if m.writingMetadata { ProgressView().controlSize(.small) }
-                Text(result.isEmpty ? "介质文件只记录本介质的清单与同步情况。完整工作区请使用「管理数据备份」。" : result)
+                Text(result.isEmpty ? "介质文件只记录本介质的清单与同步情况。" : result)
                     .font(.callout).foregroundStyle(failure ? Color.warn : Color.muted).textSelection(.enabled).lineLimit(3)
                 Spacer()
                 if m.demo {
@@ -87,7 +101,7 @@ struct WorkspaceCenter:View {
         return VStack(alignment:.leading,spacing:14) {
             HStack {
                 Image(systemName:lib.kind.symbol).font(.system(size:19))
-                    .foregroundStyle(lib.kind == .photos ? Color.accentInk : Color.cyan)
+                    .foregroundStyle(lib.kind == .photos ? Color.accentInk : Color.infoInk)
                 if active { Text("当前").font(.caption).foregroundStyle(Color.accentInk) }
                 Spacer()
                 if active {

@@ -23,9 +23,10 @@ struct GalleryDensity:Equatable {
 struct GalleryZoomBar:View {
     let layout:GalleryDensity
     let set:(Int)->Void
+    let step:(Int)->Void
     var body:some View {
         HStack(spacing:4) {
-            Button { set(layout.columns+1) } label:{
+            Button { step(1) } label:{
                 Image(systemName:"minus").frame(width:22,height:24).contentShape(Rectangle())
             }.keyboardShortcut("-").disabled(layout.columns == layout.maximum)
                 .help("缩小缩略图 (⌘−)").accessibilityLabel("缩小缩略图")
@@ -35,22 +36,28 @@ struct GalleryZoomBar:View {
                 .controlSize(.small).frame(width:92)
                 .accessibilityLabel("缩略图大小").accessibilityValue("每行 \(layout.columns) 张")
                 .help("每行 \(layout.columns) 张 · ⌘0 恢复默认")
-            Button { set(layout.columns-1) } label:{
+            Button { step(-1) } label:{
                 Image(systemName:"plus").frame(width:22,height:24).contentShape(Rectangle())
             }.keyboardShortcut("=").disabled(layout.columns == 1)
                 .help("放大缩略图 (⌘+)").accessibilityLabel("放大缩略图")
         }.foregroundStyle(Color.primary)
             .background {
                 Button("") { set(0) }.keyboardShortcut("0").opacity(0)
-                Button("") { set(max(1,layout.columns-1)) }.keyboardShortcut("+").opacity(0)
+                Button("") { step(-1) }.keyboardShortcut("+",modifiers:[.command,.shift]).opacity(0)
             }
     }
 }
 
 struct GalleryBounds:PreferenceKey {
-    static var defaultValue:[String:Anchor<CGRect>] { [:] }
-    static func reduce(value:inout [String:Anchor<CGRect>],nextValue:()->[String:Anchor<CGRect>]) {
-        value.merge(nextValue(),uniquingKeysWith:{ _,new in new })
+    struct Value {
+        var cells:[String:Anchor<CGRect>] = [:]
+        var controls:[Anchor<CGRect>] = []
+    }
+    static var defaultValue:Value { Value() }
+    static func reduce(value:inout Value,nextValue:()->Value) {
+        let next = nextValue()
+        value.cells.merge(next.cells,uniquingKeysWith:{ _,new in new })
+        value.controls.append(contentsOf:next.controls)
     }
 }
 
@@ -70,6 +77,7 @@ struct GalleryBounds:PreferenceKey {
 struct GalleryMarquee:NSViewRepresentable {
     let viewport:GalleryViewport
     let cells:[String:CGRect]
+    let controls:[CGRect]
     let selected:String?
     let batch:Set<String>
     let change:(Set<String>,Bool)->Void
@@ -83,6 +91,7 @@ struct GalleryMarquee:NSViewRepresentable {
         view.change = change
         view.batch = batch
         view.selected = selected
+        view.controls = controls
         view.cells = cells
     }
     static func dismantleNSView(_ view:MarqueeView,coordinator:()) { view.stop() }
@@ -91,6 +100,7 @@ struct GalleryMarquee:NSViewRepresentable {
 final class MarqueeView:NSView {
     var change:((Set<String>,Bool)->Void)?
     var batch = Set<String>()
+    var controls = [CGRect]()
     var selected:String?
     var cells = [String:CGRect]() {
         didSet {
@@ -121,7 +131,8 @@ final class MarqueeView:NSView {
     required init?(coder:NSCoder) { nil }
     override func hitTest(_ point:NSPoint) -> NSView? {
         let p = convert(point,from:superview)
-        guard visibleRect.contains(p), !cells.values.contains(where:{ $0.contains(p) }) else { return nil }
+        guard visibleRect.contains(p), !controls.contains(where:{ $0.contains(p) }),
+              !cells.values.contains(where:{ $0.contains(p) }) else { return nil }
         return self
     }
     override func mouseDown(with event:NSEvent) {

@@ -5,23 +5,65 @@ import AppKit
 final class ImportFlow: ObservableObject {
     @Published var from: Source?
     @Published var to: Source?
-    @Published var plan: ImportPlan?
-    @Published var selected = Set<UUID>()
+    @Published var plan: ImportPlan? { didSet { updateSections() } }
+    @Published var selected = Set<UUID>() { didSet { refreshAllocation() } }
     @Published var batchID:UUID?
     @Published var projectID:UUID?
     @Published var draftProject:MediaProject?
     func projects(_ m:Model) -> [MediaProject] { m.cat.projects + (draftProject.map { [$0] } ?? []) }
-    @Published var report: ImportReport?
+    @Published var report: ImportReport? { didSet { updateSections() } }
+    private(set) var sections = [ImportSection]()
+
+    private func updateSections() {
+        sections = ImportSection.make(rows,selected:selected,report:report)
+    }
+
+    func toggle(_ row:ImportRow) {
+        guard !busy, report == nil, row.allowed else { return }
+        if selected.contains(row.id) { selected.remove(row.id) } else { selected.insert(row.id) }
+    }
+
+    func toggleSuggested() {
+        guard !busy, report == nil, let group = sections.first(where:{ $0.id == .suggested }) else { return }
+        let ids = group.rows.map(\.id)
+        if selected.isSuperset(of:ids) { selected.subtract(ids) }
+        else { selected.formUnion(ids) }
+    }
+
     @Published var progress = ""
     @Published var notice = ""
     private var session: HotSession?
-    @Published var proposal:HotProposal?
+    @Published var balance = true
+    @Published private(set) var pending:ImportResume?
+    @Published private(set) var resuming = false
+    private var estimate:Task<Void,Never>?
     @Published private(set) var needsAccessConfirmation = false
-    private var prepared:HotProposal?
+    @Published private var prepared:HotProposal?
     var allocation:HotProposal? {
         guard let prepared, prepared.ids == selected else { return nil }
         return prepared
     }
+    var distribution:HotDistribution? { allocation?.plan(balance) }
+
+    // Allocation depends on the selection, not on new I/O. Invalidate old
+    // results immediately. A delayed estimate must never start an import.
+    private func refreshAllocation() {
+        estimate?.cancel()
+        guard let session, report == nil, plan != nil, !selected.isEmpty, allocation == nil else { return }
+        let ids = selected
+        if session.plan.rows.count + session.candidates.count < 250 {
+            prepared = HotProposal(session:session,ids:ids)
+            return
+        }
+        estimate = Task { [weak self] in
+            do { try await Task.sleep(for:.milliseconds(75)) } catch { return }
+            let choice = await Task.detached(priority:.userInitiated) { HotProposal(session:session,ids:ids) }.value
+            guard !Task.isCancelled, let self, self.selected == ids,
+                  self.session?.previews === session.previews, self.report == nil else { return }
+            self.prepared = choice
+        }
+    }
+
     var skipped:[String] { session?.skipped ?? [] }
     @Published var moved = 0
     @Published var demoBefore:Int?
@@ -35,13 +77,12 @@ final class ImportFlow: ObservableObject {
     func reset() {
         prepared = nil
         needsAccessConfirmation = false
-        proposal = nil
         moved = 0
         demoBefore = nil
         allocated = [:]
+        plan = nil
         report = nil
         batchID = nil
-        plan = nil
         session = nil
         selected = []
         notice = ""
@@ -50,11 +91,17 @@ final class ImportFlow: ObservableObject {
         self.plan = plan
         restoreSelection()
     }
+    func usePreview(_ result:HotSession,initial:HotProposal? = nil) {
+        session = result
+        prepared = initial
+        from = result.plan.input
+        set(result.plan)
+    }
     func restoreSelection() {
         selected = Set(rows.filter { $0.recommended && $0.allowed }.map(\.id))
     }
     func projectChanged(_ model:Model) {
-        guard !busy, report == nil, let old = plan else { return }
+        guard !busy, !resuming, report == nil, let old = plan else { return }
         let project = projects(model).first { $0.id == projectID }
         // Reuse the same source scan and destination identity as the preview.
         // Changing a project must change both the displayed paths and the writer.
@@ -83,6 +130,46 @@ final class ImportFlow: ObservableObject {
         to = plan.destination
         set(plan)
     }
+    func loadPending(_ model:Model) {
+        guard !model.demo, !busy else { return }
+        do { pending = try ImportResume.load(in:model.store.root,catalog:model.cat) }
+        catch { notice = error.localizedDescription }
+    }
+
+    func resume(_ model:Model) {
+        guard !busy, !model.demo, let saved = pending else { return }
+        reset()
+        let original = saved.source
+        from = nil
+        guard let current = source(URL(fileURLWithPath:original.path,isDirectory:true),model:model) else { return }
+        let destination = model.cat.sources.first { $0.id == saved.targetID }
+        if let id = saved.targetID, destination == nil || model.cat.hotSettings?.memberIDs.contains(id) != true {
+            notice = "原来的存储位置已移除，请重新选择来源。"
+            return
+        }
+        let existing = model.cat.projects.contains { $0.id == saved.projectID }
+        guard saved.projectID == nil || existing || saved.draftProject != nil else {
+            notice = "原项目已删除，请重新选择来源。"
+            return
+        }
+        draftProject = existing ? nil : saved.draftProject
+        projectID = saved.projectID
+        to = destination
+        balance = saved.balance
+        resuming = true
+        from = current.id == original.id ? current : original
+        analyze(model)
+    }
+
+    func discardPending(_ model:Model) {
+        guard !busy, !model.demo else { return }
+        do {
+            try ImportResume.clear(in:model.store.root,catalog:model.cat)
+            pending = nil
+            resuming = false
+        } catch { notice = error.localizedDescription }
+    }
+
     func pickSource(_ model:Model) {
         guard !busy, !model.demo else { return }
         let picker = NSOpenPanel()
@@ -97,6 +184,13 @@ final class ImportFlow: ObservableObject {
     func useSource(_ url:URL,model:Model) {
         guard !busy, !model.demo else { return }
         guard let picked = source(url,model:model) else { return }
+        if resuming {
+            to = nil
+            draftProject = nil
+            projectID = nil
+        }
+        resuming = false
+        balance = true
         from = picked
         analyze(model)
     }
@@ -128,6 +222,7 @@ final class ImportFlow: ObservableObject {
         work = nil
         canCancel = false
         model.importWorking = false
+        if model.importing && report != nil { showSuccess(model) }
     }
     func cancel() {
         guard canCancel else { return }
@@ -145,6 +240,7 @@ final class ImportFlow: ObservableObject {
             return
         }
         let only = to?.id
+        let saved = resuming ? pending : nil
         let library = model.cat, cache = model.store.cache
         // Do not resolve links, look up the disk or open files on an unknown mount
         // until the user has explicitly agreed to read it.
@@ -171,14 +267,34 @@ final class ImportFlow: ObservableObject {
                     Task { @MainActor in if self.canCancel { self.progress = text } }
                 }
                 try Task.checkCancellation()
-                let ids = Set(result.plan.rows.filter { $0.recommended && $0.allowed }.map(\.id))
+                let ids = saved?.selection(in:result.plan) ?? Set(result.plan.rows.filter { $0.recommended && $0.allowed }.map(\.id))
+                let completed = saved?.completedCount(in:result.plan) ?? 0
                 let initial = ids.isEmpty ? nil : HotProposal(session:result,ids:ids)
                 await MainActor.run {
                     defer { finish(model) }
                     guard canCancel && !Task.isCancelled else { notice = "已取消检查，未导入素材。"; return }
-                    session = result
-                    prepared = initial
-                    set(result.plan)
+                    if let saved, ids.count + completed != saved.count {
+                        notice = "有 \(saved.count - completed - ids.count) 项已变更或找不到。请接回原硬盘重试，或重新选择来源。"
+                        return
+                    }
+                    if let saved, completed == saved.count {
+                        discardPending(model)
+                        from = nil
+                        if pending == nil { notice = "上次选择的素材已全部在库，无需再次导入。" }
+                        return
+                    }
+                    if saved != nil {
+                        session = result
+                        prepared = initial
+                        // Never reselect an omitted photo or a new arrival on resume.
+                        let original = result.plan
+                        plan = ImportPlan(input:original.input,destination:original.destination,
+                                          rows:original.rows.filter { ids.contains($0.id) },project:original.selectedProject)
+                        selected = ids
+                    } else {
+                        usePreview(result,initial:initial)
+                        if pending != nil { notice = "开始新的导入将替换上次未完成的任务。已写入的文件会保留。" }
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -195,34 +311,21 @@ final class ImportFlow: ObservableObject {
         }
     }
 
-    func run(_ model:Model) {
+    func run(_ model:Model,confirmingMigration:UUID? = nil) {
         guard !busy, let plan, report == nil else { return }
         let summary = ImportSummary(rows:plan.rows,selected:selected)
         guard !summary.chosen.isEmpty else { return }
         guard plan.selectedProject?.id == projectID else { projectChanged(model); return }
         let ids = Set(summary.chosen.map(\.id))
         if !model.demo {
-            guard let session else { return }
-            if let allocation {
-                reviewOrImport(allocation,model:model)
-                return
-            }
-            start(model,"正在检查可用空间…")
-            work = Task.detached(priority:.userInitiated) { [self] in
-                let summary = HotProposal(session:session,ids:ids)
-                await MainActor.run {
-                    let stopped = Task.isCancelled || !canCancel
-                    finish(model)
-                    guard !stopped else { return }
-                    prepared = summary
-                    reviewOrImport(summary,model:model)
-                }
-            }
+            guard let choice = allocation, choice.ids == ids else { return }
+            let distribution = choice.plan(balance)
+            guard distribution.unplaced.isEmpty,
+                  distribution.moveCount == 0 || confirmingMigration == choice.id else { return }
+            do { try model.checkHotContext(choice.session.catalog) }
+            catch { notice = error.localizedDescription; return }
+            execute(choice,distribution:distribution,model:model)
             return
-        }
-        if let project = plan.selectedProject {
-            let text = summary.actions+"。这些素材在演示库中将改归「"+project.name+"」，替换原项目归属。"
-            guard model.confirm("模拟导入到项目？",text,"模拟导入") else { return }
         }
         demoBefore = model.all.filter { $0.deleted == nil }.count
         let writes = summary.chosen.flatMap { $0.writes.map { ImportFile($0.output) } }
@@ -230,22 +333,9 @@ final class ImportFlow: ObservableObject {
         complete(model,outcome,destination:plan.simulatedResult(ids),error:nil)
     }
 
-    private func reviewOrImport(_ choice:HotProposal,model:Model) {
-        guard !busy, report == nil, choice.ids == selected, let session,
-              session.previews === choice.session.previews, session.plan.selectedProject?.id == projectID else { return }
-        do { try model.checkHotContext(session.catalog) }
-        catch { notice = error.localizedDescription; return }
-        if choice.needsReview { proposal = choice }
-        else { execute(choice,balance:true,model:model) }
-    }
-
-    func execute(_ choice:HotProposal,balance:Bool,model:Model) {
-        guard !busy, report == nil, let session, choice.ids == selected,
-              session.previews === choice.session.previews, session.plan.selectedProject?.id == projectID,
-              !choice.needsReview || proposal?.id == choice.id else { return }
-        let plan = choice.plan(balance)
-        guard plan.unplaced.isEmpty else { return }
-        proposal = nil
+    private func execute(_ choice:HotProposal,distribution plan:HotDistribution,model:Model) {
+        guard let session, let preview = self.plan, session.previews === choice.session.previews else { return }
+        let root = model.store.root, only = to?.id, strategy = balance
         let draft = draftProject
         var labels = [UUID:String]()
         for target in session.targets {
@@ -254,25 +344,49 @@ final class ImportFlow: ObservableObject {
         allocated = labels
         let writes = Dictionary(uniqueKeysWithValues:plan.incoming.values.flatMap { $0 }.map { ($0.id,$0) })
         self.plan = ImportPlan(input:session.plan.input,destination:session.plan.destination,
-                               rows:session.plan.rows.map { writes[$0.id] ?? $0 },project:session.plan.selectedProject)
+                               rows:preview.rows.map { writes[$0.id] ?? $0 },project:session.plan.selectedProject)
         start(model,plan.moveCount > 0 ? "正在检查迁移条件…" : "准备写入…")
         work = Task.detached(priority:.userInitiated) { [self] in
+            let snapshot = ImportResume(plan:preview,selected:choice.ids,catalog:session.catalog,
+                                        targetID:only,balance:strategy,draftProject:draft)
+            do {
+                try snapshot.save(in:root)
+            } catch {
+                await MainActor.run {
+                    allocated = [:]
+                    notice = "无法保存导入进度，尚未写入原件。"+error.localizedDescription
+                    finish(model)
+                }
+                return
+            }
             let result = await HotExecution(session:session,distribution:plan).execute(model:model,draft:draft) { text in
                 Task { @MainActor in if self.canCancel { self.progress = text } }
             }
+            let remaining = snapshot.removing(finished:result.report.finished,from:preview)
+            let saved = (try? remaining.save(in:root)) != nil
             await MainActor.run {
                 batchID = result.operationID
                 if batchID != nil { draftProject = nil }
                 moved = result.moved
-                report = result.report
+                pending = remaining.count > 0 ? remaining : nil
+                var outcome = result.report
+                if !saved { outcome.warning += " 进度未能更新，下次继续时会重新检查已完成的文件。" }
+                report = outcome
                 finish(model)
             }
         }
     }
+
+    private func showSuccess(_ model:Model) {
+        guard !busy, let batchID, let report, !report.cancelled, report.warning.isEmpty,
+              report.errors.isEmpty, !report.finished.isEmpty, report.finished == selected else { return }
+        model.showImported(batchID:batchID,count:report.finished.count,restored:report.files == 0)
+    }
+
     func complete(_ model:Model,_ outcome:ImportReport,destination:Source?,error:Error?) {
         var summary = outcome
         do {
-            if outcome.files > 0, let plan {
+            if !outcome.finished.isEmpty, let plan {
                 var value = model.cat
                 if let draftProject, projectID == draftProject.id { value.projects.append(draftProject) }
                 let batch = try value.recordImport(plan:plan,report:outcome,destination:destination,projectID:projectID)

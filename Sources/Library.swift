@@ -30,8 +30,9 @@ struct Source: Codable, Identifiable {
     var batches:[ImportBatch]?
     var folderRules:[String:FolderRule]?
     var managedLocation:ManagedLocation?
+    var appleLibraryID:String?
     var isManagedOriginals:Bool { managedLocation != nil }
-    var symbol: String { (medium ?? .folder).icon }
+    var symbol: String { isApplePhotos ? "photo.on.rectangle.angled" : (medium ?? .folder).icon }
 }
 
 struct Component: Codable, Hashable {
@@ -53,6 +54,7 @@ struct CopyInfo: Codable {
     var uncertain = false
     var detectedOrigin: String?
     var dateEvidence:String? = nil
+    var applePhoto:ApplePhoto?
     var id: String { files[0].hash }
     var primary: String { files[0].file }
     var missingLivePart: String? {
@@ -98,6 +100,7 @@ struct Asset: Identifiable {
     var retainedBy:String? { project?.keepLocal == true ? project?.name : nil }
     var dateEvidence:String?
     var dateDisputed = false
+    var nameHint:ImageHint?
     var name: String { files[0].name }
     var stem: String { (name as NSString).deletingPathExtension }
     var year: Int { Int(day.prefix(4)) ?? 0 }
@@ -130,7 +133,10 @@ struct Catalog: Codable {
         demo = try data.decode(Bool.self,forKey:.demo)
         workspaceID = try data.decode(UUID.self,forKey:.workspaceID)
         libraries = try data.decode([AssetLibrary].self,forKey:.libraries)
-        for i in libraries.indices { libraries[i].normalizeProjects() }
+        for i in libraries.indices {
+            libraries[i].normalizeProjects()
+            if !demo { libraries[i].removeUnusedBackupDefaults() }
+        }
         devices = try data.decode([StorageDevice].self,forKey:.devices)
         activeIndex = try data.decode(Int.self,forKey:.activeIndex)
         guard libraries.indices.contains(activeIndex), libraries.allSatisfy({ library in
@@ -150,7 +156,15 @@ struct Catalog: Codable {
     func assets() -> [Asset] {
         guard photoLibrary else { return [] }
         let memberships = ProjectIndex(self)
-        let sources = self.sources.map(\.catalogView)
+        let suppressed = current.suppressedIDs
+        let sources = self.sources.map { original -> Source in
+            var view = original.catalogView
+            if !suppressed.isEmpty {
+                if !original.isManagedOriginals { view.copies.removeAll { suppressed.contains($0.id) } }
+                view.previousCopies?.removeAll { suppressed.contains($0.id) }
+            }
+            return view
+        }
         var grouped = [String: [Location]]()
         for s in sources {
             for c in s.copies { grouped[c.id, default: []].append(Location(source: s, copy: c)) }
@@ -180,7 +194,7 @@ struct Catalog: Codable {
             }
         }
         let unchecked = Set(groups.filter { group in
-            let locations = sources.filter { $0.groupID == group.id }
+            let locations = sources.filter { $0.groupID == group.id && !$0.isApplePhotos }
             return locations.isEmpty || locations.contains { !$0.verifiedIndex }
         }.map(\.id))
         var result = grouped.map { id, list in
@@ -204,9 +218,12 @@ struct Catalog: Codable {
                 $0.source.viaPhone == true || group($0.source.groupID)?.scope == .phone
             }
             var asset = Asset(id: id, locations: list, files: components, day: first.day, place: first.place,
-                         favorite: favorites.contains(id), deleted: deleted[id], releasedIDs: releasedMedia[id] ?? [],
+                         favorite: favorites.contains(id) || (current.unstarredApplePhotos?.contains(id) != true && list.contains { $0.copy.applePhoto?.favorite == true }), deleted: deleted[id], releasedIDs: releasedMedia[id] ?? [],
                          groups:groups,origin:origin,inPhone:phone,
                          conflict: uncertain, sample: demo, unchecked:unchecked)
+            if asset.kind == .photo {
+                asset.nameHint = list.lazy.compactMap { ImageHint.name($0.copy.primary) }.first
+            }
             asset.resolveDate(manual:current.yearOverrides?[id])
             memberships.apply(to:&asset)
             for index in indexes {
@@ -251,6 +268,14 @@ struct Catalog: Codable {
 
     func validateLibrary() throws {
         try validatePolicies()
+        let identifiers = appleSources.compactMap(\.appleLibraryID)
+        guard Set(identifiers).count == identifiers.count else { throw CatalogError("Apple 照片图库重复。") }
+        for source in appleSources {
+            guard isMainLibrary, !demo, !source.isManagedOriginals, !source.remote,
+                  source.path.lowercased().hasSuffix(".photoslibrary"), source.inventory == nil,
+                  UUID(uuidString:source.appleLibraryID ?? "") != nil,
+                  source.copies.allSatisfy({ $0.applePhoto != nil }) else { throw CatalogError("Apple 照片来源无效。") }
+        }
         try validateProjects()
         guard Set(sources.map(\.id)).count == sources.count, demo || releasedMedia.isEmpty else {
             throw CatalogError("管理数据来源不匹配")
@@ -278,6 +303,68 @@ struct Catalog: Codable {
             }
         }
     }
+    // Keep the original import exercise in a stable order. New scenes use
+    // separate IDs, including 90...94 from the first standalone preview.
+    @discardableResult
+    mutating func addDemoScenes(year:Int) -> Bool {
+        guard demo, isMainLibrary, let mac = sources.firstIndex(where:{ $0.medium == .mac }) else { return false }
+        // A custom demo snapshot can have its own assets. Only expand the
+        // shipped library, identified by its original scene IDs.
+        let existing = sources.flatMap(\.copies)
+        var known = Set(existing.map(\.id)).union(current.removedSamples ?? [])
+        guard Set(["0","3","6","14","22","28"]).isSubset(of:known) else { return false }
+        let originalCount = known.count
+        let disk = sources.firstIndex { $0.medium == .disk } ?? mac
+        let nas = sources.firstIndex { $0.medium == .network }
+        let cloud = sources.firstIndex { $0.medium == .cloud }
+        let days = ["09-21","05-12","03-18","12-08","04-06","06-15","11-23","07-05"]
+        let places = ["窗边的猫","公园遛狗","周末餐桌","午后咖啡","春日花市","自然观察","城市漫步","在路上"]
+        let series = [32,41,60,75]
+        let reduced = [34,39,44,45,51,54,59,64,69,73,77]
+        let anchor = existing.first { $0.id == "0" }
+        let start = anchor.flatMap { Int($0.day.prefix(4)) } ?? year
+        var additions = [Int:[CopyInfo]]()
+        func insert(_ id:Int,day:String,place:String,stem:String,location:Int,backup:Bool) {
+            guard known.insert(String(id)).inserted else { return }
+            let url = Bundle.main.url(forResource:String(id),withExtension:"jpg",subdirectory:"Samples")
+            let size = url.flatMap { try? $0.resourceValues(forKeys:[.fileSizeKey]).fileSize } ?? (id < 80 ? 160000 : 9500)
+            let file = Component(ext:"JPG",size:Int64(size),hash:String(id),file:"\(day.prefix(4))/\(place)/\(stem).jpg")
+            let copy = CopyInfo(day:day,place:place,files:[file])
+            additions[location,default:[]].append(copy)
+            if backup, let nas { additions[nas,default:[]].append(copy) }
+            if backup, let cloud, id % 4 != 0 { additions[cloud,default:[]].append(copy) }
+        }
+        for id in 32...79 {
+            let event = (id-32)/6
+            let day = "\(start-event/3)-"+days[event]
+            let place = places[event], stem = "IMG_\(6100+id)"
+            let location = event.isMultiple(of:2) ? mac : disk
+            if let n = series.firstIndex(of:id) {
+                for (frame,key) in [id,300+2*n,301+2*n].enumerated() {
+                    insert(key,day:day,place:place,stem:stem+"_BURST00\(frame+1)",location:location,backup:true)
+                }
+            } else {
+                insert(id,day:day,place:place,stem:stem,location:location,backup:true)
+                if let n = reduced.firstIndex(of:id) {
+                    insert(308+n,day:day,place:place,stem:stem+"_转存",location:mac,backup:false)
+                }
+            }
+        }
+        for (id,key) in [(90,"0"),(91,"0"),(92,"3"),(93,"14"),(94,"6")] {
+            guard let original = existing.first(where:{ $0.id == key }) else { continue }
+            let stem = (original.files[0].name as NSString).deletingPathExtension
+            insert(id,day:original.day,place:original.place,stem:stem+(id == 91 ? "_缩略版" : "_压缩版"),location:mac,backup:false)
+        }
+        let examples = ["截屏_在册图库","IMG_8102","Screenshot_放大预览","IMG_8104",
+                        "IMG_8105","表情包_好耶","Sticker_先歇会儿","IMG_8108"]
+        for (i,stem) in examples.enumerated() {
+            insert(400+i,day:"\(start)-08-0\(i < 4 ? 2 : 3)",place:i < 4 ? "使用记录" : "聊天收藏",
+                   stem:stem,location:mac,backup:false)
+        }
+        for (index,copies) in additions { sources[index].copies += copies }
+        return known.count != originalCount
+    }
+
     static func example(year: Int) -> Catalog {
         var cat = Catalog(demo: true, sources: [
             Source(name: "Mac 本机", groupID: .local,medium:.mac), Source(name: "移动硬盘", groupID: .local, connected: false,medium:.disk),

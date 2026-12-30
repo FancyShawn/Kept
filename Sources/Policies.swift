@@ -62,12 +62,29 @@ struct StorageGroup: Codable, Identifiable, Equatable {
         }
     }
     static var defaults: [Self] {
-        [
-            Self(id:.local,name:"本地热库",tier:.hot,scope:.recent,medium:.mac),
+        [Self(id:.local,name:"本地热库",tier:.hot,scope:.recent,medium:.mac)]
+    }
+    // Only old snapshots and the example catalog use fixed backup IDs.
+    static func legacyBackups(for kind:LibraryKind) -> [Self] {
+        if kind == .files {
+            return [
+                Self(id:.nas,name:"NAS 归档",tier:.cold,scope:.all,requireXMP:false,medium:.network),
+                Self(id:.cloud,name:"云端备份",tier:.disaster,scope:.optional,requireXMP:false,medium:.cloud)
+            ]
+        }
+        return [
             Self(id:.phone,name:"NAS 手机备份",tier:.hot,scope:.phone,requireXMP:false,medium:.phone),
             Self(id:.cloud,name:"阿里云盘",tier:.disaster,scope:.all,medium:.cloud),
             Self(id:.nas,name:"NAS 归档",tier:.cold,scope:.all,medium:.network)
         ]
+    }
+    static func backup(_ medium:Medium) -> Self {
+        switch medium {
+        case .phone: return Self(name:"手机自动备份",tier:.hot,scope:.phone,requireXMP:false,medium:.phone)
+        case .cloud: return Self(name:"云盘备份",tier:.disaster,scope:.all,medium:.cloud)
+        case .network: return Self(name:"NAS 归档",tier:.cold,scope:.all,medium:.network)
+        default: return Self(medium:medium)
+        }
     }
 }
 struct OriginInfo: Codable, Equatable {
@@ -136,17 +153,31 @@ extension Asset {
     func releaseBytes(_ now:Int) -> Int64 {
         releaseLocations(now).flatMap(\.copy.files).reduce(0) { $0 + $1.size }
     }
+    func missingComponent(at loc:Location) -> String? {
+        if let part = loc.copy.missingLivePart { return part }
+        let xmp = groups.first(where:{$0.id == loc.source.groupID})?.requireXMP ?? true
+        return files.first { file in
+            (xmp || file.ext != "XMP") && !loc.copy.files.contains { $0.hash == file.hash }
+        }?.ext
+    }
+    // A known good copy makes missing components elsewhere a storage issue.
+    // Keep the more conservative "incomplete" check for retention decisions.
+    var needsReview:Bool {
+        locations.isEmpty || conflict || dateDisputed ||
+        locations.allSatisfy { missingComponent(at:$0) != nil }
+    }
     var incomplete: Bool {
-        locations.isEmpty || conflict || dateDisputed || locations.contains { loc in
-            let xmp = groups.first(where:{$0.id == loc.source.groupID})?.requireXMP ?? true
-            return loc.copy.missingLivePart != nil || files.contains { file in
-                (xmp || file.ext != "XMP") && !loc.copy.files.contains { $0.hash == file.hash }
-            }
-        }
+        locations.isEmpty || conflict || dateDisputed || locations.contains { missingComponent(at:$0) != nil }
     }
 }
 
 extension Catalog {
+    // A registered target is enough, including offline NAS and cloud accounts without a mount.
+    var hasBackupTarget:Bool { photoLibrary && sources.contains(where:\.remote) }
+    var localStorageOnly:Bool {
+        photoLibrary && !groups.contains { [.network,.cloud,.phone].contains($0.medium) || $0.tier == .cold || $0.tier == .disaster }
+            && !sources.contains(where:\.remote)
+    }
     var firstGroup: StorageGroup { groups.first ?? StorageGroup.defaults[0] }
     func group(_ id:GroupID) -> StorageGroup? { groups.first { $0.id == id } }
     var windowSummary:String {
@@ -246,6 +277,39 @@ struct GroupCoverage {
             case .listed: listed += 1
             case nil: break
             }
+        }
+    }
+}
+
+extension GroupCoverage {
+    var recheckSummary:String {
+        if total == 0 { return "暂无适用素材" }
+        if complete == total { return "\(total) 项完整" }
+        var parts = [String]()
+        if missing > 0 { parts.append("待备份 \(missing) 项") }
+        if listed > 0 { parts.append("清单匹配 \(listed) 项") }
+        if unknown > 0 { parts.append("未核实 \(unknown) 项") }
+        return parts.joined(separator:" · ")
+    }
+}
+
+extension Asset {
+    func backupDetail(in group:StorageGroup,gap:BackupGap) -> (name:String,status:String) {
+        switch gap {
+        case .listed: return (inventoryHits[group.id]?.path ?? name,"清单匹配")
+        case .unknown: return (name,conflict ? "版本有冲突" : "未核实")
+        case .missing:
+            let copies = locations.filter { $0.source.groupID == group.id && !releasedIDs.contains($0.source.id) }
+            let required = files.filter { group.requireXMP || $0.ext != "XMP" }
+            // Show the gaps in one copy. Parts across two disks do not make a complete original.
+            guard let best = copies.max(by:{ $0.copy.files.count < $1.copy.files.count }) else {
+                return (required.map(\.name).joined(separator:"、"),"缺少整项")
+            }
+            let missing = required.filter { part in !best.copy.files.contains { $0.hash == part.hash } }
+            let names = missing.map(\.name).joined(separator:"、")
+            let parts = missing.map(\.ext).joined(separator:"、")
+            let reason = parts.isEmpty ? best.copy.missingLivePart : parts
+            return (names.isEmpty ? best.copy.primary : names,reason.map { "缺 "+$0 } ?? "组件不全")
         }
     }
 }

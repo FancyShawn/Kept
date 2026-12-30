@@ -1,23 +1,14 @@
 import SwiftUI
 import AppKit
 
-extension Color {
-    static let accentInk = Color(red:0.38,green:0.88,blue:0.75)
-    static let plane = Color(red:0.073,green:0.082,blue:0.096)
-    static let shelf = Color(red:0.101,green:0.113,blue:0.13)
-    static let surface = Color.white.opacity(0.065)
-    static let edge = Color.white.opacity(0.09)
-    static let muted = Color(white:0.63)
-    static let warn = Color(red:0.99,green:0.72,blue:0.37)
-}
 extension Coverage {
     var color: Color {
         switch self {
-        case .listed: return .cyan
+        case .listed: return .infoInk
         case .full: return .accentInk
         case .partial: return .warn
-        case .absent: return .white.opacity(0.28)
-        case .unknown: return Color(red:0.66,green:0.74,blue:0.96)
+        case .absent: return .muted
+        case .unknown: return .diskPurple
         }
     }
     var label: String {
@@ -35,7 +26,7 @@ struct ActionStyle: ButtonStyle {
     var danger = false
     func makeBody(configuration:Configuration) -> some View {
         configuration.label.font(.system(size:13,weight:.medium))
-            .foregroundStyle(primary ? Color.plane : (danger ? Color(red:1,green:0.52,blue:0.51) : .white.opacity(0.9)))
+            .foregroundStyle(primary ? Color.onAccent : (danger ? Color.dangerInk : .ink))
             .padding(.horizontal,13).frame(height:34)
             .background(primary ? Color.accentInk : Color.surface,in:RoundedRectangle(cornerRadius:9))
             .opacity(configuration.isPressed ? 0.55 : 1)
@@ -57,7 +48,7 @@ struct SidebarRow: View {
                 Spacer(minLength:3)
                 Text(extra).font(.system(size:12)).monospacedDigit().opacity(selected ? 1:0.66)
             }
-            .foregroundStyle(selected ? Color.accentInk : Color.white.opacity(0.84))
+            .foregroundStyle(selected ? Color.accentInk : Color.ink)
             .padding(.horizontal,12).frame(height:35)
             .background(selected ? Color.accentInk.opacity(0.13) : (hover ? Color.surface : Color.clear),in:RoundedRectangle(cornerRadius:8))
             .contentShape(Rectangle())
@@ -73,26 +64,6 @@ struct Sidebar: View {
             && m.projectID == nil && (x != .all || m.year == 0)
         return SidebarRow(icon:x.icon,title:x.rawValue,selected:selected,
                    extra:String(m.all.filter { m.matches($0,x) }.count)) { m.go(x) }
-    }
-    var checks:some View {
-        let pages:[SectionID] = [.needs,.issues,.release]
-        let selected = !m.managing && !m.organizing && m.groupFilter == nil && pages.contains(m.section)
-        return Menu {
-            ForEach(pages,id:\.self) { page in
-                Button { m.go(page) } label:{
-                    Label("\(page.rawValue)  ·  \(m.all.filter { m.matches($0,page) }.count)",systemImage:page.icon)
-                }
-            }
-        } label:{
-            HStack(spacing:10) {
-                Image(systemName:selected ? m.section.icon : "checklist").frame(width:18)
-                Text(selected ? m.section.rawValue : "智能检查")
-                Spacer()
-                Image(systemName:"chevron.up.chevron.down").font(.caption)
-            }.padding(.horizontal,12).frame(height:35)
-                .foregroundStyle(selected ? Color.accentInk : .white.opacity(0.84))
-                .background(selected ? Color.accentInk.opacity(0.13) : .clear,in:RoundedRectangle(cornerRadius:8))
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden)
     }
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
@@ -134,19 +105,19 @@ struct Sidebar: View {
                     VStack(alignment:.leading,spacing:2) {
                         route(.all)
                         route(.favorites)
+                        SidebarRow(icon:SectionID.smart.icon,title:SectionID.smart.rawValue,
+                                   selected:!m.managing && !m.organizing && (m.section == .smart || m.section == .issues || m.section.isImageReview),
+                                   extra:m.photoIndex.groups.isEmpty ? "" : "\(m.photoIndex.groups.count) 组") { m.go(.smart) }
                         route(.trash)
                         ProjectNavigation(m:m).id(m.cat.current.id)
                     }
                 }.scrollIndicators(.hidden)
                 Divider().padding(.vertical,10)
-                checks
-                SidebarRow(icon:"internaldrive",title:"备份与空间",selected:false) { m.panel = .years }
-                SidebarRow(icon:"server.rack",title:"存储管理",selected:!m.organizing && m.managing) {
+                SidebarRow(icon:"server.rack",title:"存储管理",selected:!m.organizing && (m.managing || m.groupFilter != nil)) {
+                    m.panel = nil
                     m.organizing = false
                     m.managing = true
-                }
-                SidebarRow(icon:"clock.arrow.circlepath",title:"管理数据备份",selected:false) { m.panel = .backups }
-                    .padding(.bottom,14)
+                }.padding(.bottom,14)
             } else {
                 Spacer()
             }
@@ -173,17 +144,18 @@ struct MediaFrame: View {
                 }
             }.frame(width:geo.size.width,height:geo.size.height).clipped()
         }.task(id:asset.id+String(revision)) {
-            let key = asset.id as NSString
-            if let pic = pictures.object(forKey:key) { loaded = pic; return }
-            loaded = nil
-            let url = asset.sample ? Bundle.main.url(forResource:asset.id,withExtension:"jpg",subdirectory:"Samples") :
-                store.cache.appendingPathComponent(asset.id+".jpg")
-            if let url, let pic = NSImage(contentsOf:url) {
-                pictures.countLimit = 85
-                pictures.setObject(pic,forKey:key)
-                loaded = pic
-            }
+            loaded = Self.poster(asset,store:store)
         }
+    }
+    static func poster(_ asset:Asset,store:Storage) -> NSImage? {
+        let key = asset.id as NSString
+        if let pic = pictures.object(forKey:key) { return pic }
+        let url = asset.sample ? Bundle.main.url(forResource:asset.id,withExtension:"jpg",subdirectory:"Samples") :
+            LocalPreview.poster(asset.id,in:store.cache)
+        guard let url, let pic = NSImage(contentsOf:url) else { return nil }
+        pictures.countLimit = 85
+        pictures.setObject(pic,forKey:key)
+        return pic
     }
 }
 struct Dots:View {
@@ -193,9 +165,9 @@ struct Dots:View {
             ForEach(item.groups.prefix(7)) { group in
                 Circle().fill(item.status(group.id).color).frame(width:6,height:6)
             }
-            if item.groups.count > 7 { Text("+\(item.groups.count-7)").font(.caption2) }
+            if item.groups.count > 7 { Text("+\(item.groups.count-7)").font(.caption2).foregroundStyle(Color.ink) }
         }.padding(.horizontal,7).padding(.vertical,6)
-            .background(.black.opacity(0.63),in:Capsule())
+            .background(Color.plane.opacity(0.92),in:Capsule())
             .help(item.groups.map { $0.name + " · " + item.status($0.id).label }.joined(separator:"   "))
     }
 }
@@ -203,13 +175,14 @@ struct Tile:View {
     @ObservedObject var m:Model
     let item:Asset
     let selected:Bool
+    let selecting:Bool
     let layout:GalleryDensity
     @State var hover = false
     var body:some View {
         VStack(spacing:7) {
             ZStack {
-                Color.clear.aspectRatio(1.48,contentMode:.fit)
-                    .overlay { MediaFrame(asset:item,store:m.store,revision:m.previewRevision) }
+                Color.clear.aspectRatio(m.section.showWholeImage ? 1 : 1.48,contentMode:.fit)
+                    .overlay { MediaFrame(asset:item,store:m.store,fit:m.section.showWholeImage,revision:m.previewRevision) }
                 VStack {
                     HStack(alignment:.top,spacing:3) {
                         if item.locations.isEmpty {
@@ -226,7 +199,9 @@ struct Tile:View {
                                 .background(.black.opacity(0.46),in:RoundedRectangle(cornerRadius:5))
                         }
                         Spacer()
-                        if item.favorite || hover {
+                        if selecting && item.favorite {
+                            Image(systemName:"heart.fill").foregroundStyle(Color.red).shadow(radius:3)
+                        } else if !selecting && (item.favorite || hover) {
                             Button { m.toggleStar(item) } label:{
                                 Image(systemName:item.favorite ? "heart.fill" : "heart")
                                     .foregroundStyle(item.favorite ? Color(red:1,green:0.42,blue:0.45) : .white)
@@ -236,13 +211,13 @@ struct Tile:View {
                     }
                     Spacer()
                     if !layout.small { HStack { Spacer(); Dots(item:item) } }
-                }.padding(layout.compact ? 5 : 9)
+                }.foregroundStyle(.white).padding(layout.compact ? 5 : 9)
             }.clipShape(RoundedRectangle(cornerRadius:10))
-                .overlay { RoundedRectangle(cornerRadius:10).strokeBorder(selected ? Color.accentInk : .white.opacity(hover ? 0.55 : 0.09),lineWidth:selected ? 2.5 : 1) }
+                .overlay { RoundedRectangle(cornerRadius:10).strokeBorder(selected ? Color.accentInk : (hover ? Color.ink.opacity(0.55) : Color.edge),lineWidth:selected ? 2.5 : 1) }
             if !layout.compact {
                 HStack {
                     Text(item.stem).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(selected ? Color.accentInk : Color.white.opacity(0.9))
+                        .foregroundStyle(selected ? Color.accentInk : Color.ink)
                     Spacer(minLength:4)
                     if !layout.small { Text(sizeText(item.bytes)).font(.system(size:11)).foregroundStyle(Color.muted) }
                 }.padding(.horizontal,2)
@@ -251,6 +226,7 @@ struct Tile:View {
     }
 }
 private struct GalleryScope:Hashable {
+    let hideFavorites:Bool
     let workspace:UUID
     let library:UUID
     let page:SectionID
@@ -263,6 +239,7 @@ private struct GalleryScope:Hashable {
     let query:String
 
     @MainActor init(_ m:Model) {
+        hideFavorites = m.hideFavorites
         workspace = m.cat.workspaceID
         library = m.cat.current.id
         page = m.section
@@ -280,7 +257,11 @@ struct Gallery:View {
     @ObservedObject var m:Model
     @FocusState var focused:Bool
     @State private var creatingFor:ProjectSelection?
+    @State private var showingPurgeHistory = false
     @State private var batch = Set<String>()
+    @State private var selectionMode = false
+    @State private var rangeAnchor:String?
+    private var selecting:Bool { selectionMode || !batch.isEmpty }
     @AppStorage("galleryColumns") private var columns = 0
     @State private var galleryWidth:CGFloat = 720
     @State private var viewport = GalleryViewport()
@@ -303,8 +284,54 @@ struct Gallery:View {
     var body:some View {
         let scope = GalleryScope(m)
         let shown = m.visible
-        let active = shown.first(where:{ $0.id == m.selected })?.id ?? shown.first?.id
-        let selection = ProjectSelection(batch.isEmpty ? [] : shown.filter { batch.contains($0.id) && $0.deleted == nil })
+        let active = shown.first(where:{ $0.id == m.selected }) ?? shown.first
+        let items = batch.isEmpty ? [] : shown.filter { batch.contains($0.id) }
+        let selection = ProjectSelection(items)
+        HStack(spacing:0) {
+            content(shown,active:active?.id,selection:selection)
+            if let active {
+                Divider()
+                if selecting {
+                    GallerySelectionInspector(m:m,items:items,selection:selection,
+                                              create:{ creatingFor = selection },preview:preview)
+                } else {
+                    Inspector(m:m,a:active).id(active.id)
+                }
+            }
+        }
+        .onChange(of:scope) { _,_ in finishSelection() }
+        .onChange(of:m.cat.current.revision) { _,_ in
+            if case .preview = m.panel, selecting {
+                batch.formIntersection(m.visible.map(\.id))
+                if batch.isEmpty { finishSelection() }
+            } else { finishSelection() }
+        }
+        .sheet(item:$creatingFor) { selection in
+            ProjectEditor(m:m,adding:selection.ids)
+        }
+        .sheet(item:$m.trashPlan) { plan in
+            TrashReview(m:m,plan:plan)
+        }
+        .sheet(isPresented:$showingPurgeHistory) {
+            PurgeHistoryView(m:m)
+        }
+        .onChange(of:m.purging) { _,active in
+            if active { pictures.removeAllObjects() }
+        }
+        .background {
+            if !focused && !m.busy && !m.importWorking && !shown.isEmpty && m.panel == nil &&
+                m.settingsPage == nil && !m.importing && creatingFor == nil {
+                Button("") { replaceSelection(Set(m.visible.map(\.id))) }.keyboardShortcut("a").opacity(0)
+                if !selection.ids.isEmpty && m.section != .trash {
+                    // The Mac backspace key sends NSEvent's delete character (DEL).
+                    Button("") { m.mark(batch,restoring:false) }
+                        .keyboardShortcut("\u{7f}",modifiers:.command).opacity(0)
+                }
+            }
+        }
+    }
+
+    private func content(_ shown:[Asset],active:String?,selection:ProjectSelection) -> some View {
         VStack(alignment:.leading,spacing:0) {
             HStack(spacing:10) {
                 Text(title).font(.system(size:24,weight:.bold)).lineLimit(1).minimumScaleFactor(0.72).help(title)
@@ -312,28 +339,41 @@ struct Gallery:View {
                 Spacer(minLength:0)
                 HStack(spacing:7) {
                     Image(systemName:"magnifyingglass")
-                    TextField("搜索文件名、日期",text:$m.search).textFieldStyle(.plain).focused($focused)
+                    TextField("文件名、日期、标签",text:$m.search).textFieldStyle(.plain).focused($focused)
+                        .help("空格组合条件，如 2025 海滩。输入 #海滩 只匹配标签。")
                     if m.search.isEmpty {
                         Text("⌘F").font(.system(size:11))
                     } else { Button { m.search = "" } label:{ Image(systemName:"xmark.circle.fill") } }
                 }.foregroundStyle(Color.muted).padding(.horizontal,11).frame(minWidth:100,idealWidth:165,maxWidth:186).frame(height:34)
                     .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
                     .overlay { Button("") { focused = true }.keyboardShortcut("f").opacity(0) }
-                Button { m.importing = true } label: { Label("导入",systemImage:"square.and.arrow.down") }
-                    .help("去重并复制到 Mac 或移动硬盘")
-                    .buttonStyle(ActionStyle(primary:true)).fixedSize().disabled(m.busy)
+                if selecting {
+                    Button("完成",action:finishSelection).keyboardShortcut(.cancelAction)
+                        .buttonStyle(ActionStyle()).foregroundStyle(Color.accentInk).fixedSize().help("退出选择 (Esc)")
+                } else {
+                    Button { replaceSelection([]) } label:{ Label("选择",systemImage:"checkmark.circle") }
+                        .buttonStyle(ActionStyle()).fixedSize().disabled(shown.isEmpty || m.busy || m.importWorking)
+                }
+                ImportButton(m:m)
             }.padding(.top,34).padding(.bottom,20)
             if let project = m.activeProject {
                 ProjectHeader(m:m,project:project).padding(.bottom,14)
             }
             HStack(spacing:4) {
-                ForEach(Kind.allCases,id:\.self) { k in
-                    Button { m.kind = k; m.selected = nil } label: {
-                        Text(k.rawValue).font(.system(size:13,weight:.medium))
-                            .foregroundStyle(m.kind == k ? Color.accentInk : Color.muted)
-                            .padding(.horizontal,13).frame(height:29)
-                            .background(m.kind == k ? Color.accentInk.opacity(0.12) : Color.clear,in:Capsule())
-                            .contentShape(Rectangle())
+                if m.section.isImageReview {
+                    Button { m.go(.smart) } label:{ Label("智能整理",systemImage:"chevron.left") }
+                        .foregroundStyle(Color.accentInk).fixedSize()
+                    Divider().frame(height:14).padding(.horizontal,8)
+                    Toggle("隐藏收藏",isOn:$m.hideFavorites).toggleStyle(.checkbox).fixedSize()
+                } else {
+                    ForEach(Kind.allCases,id:\.self) { k in
+                        Button { m.kind = k; m.selected = nil } label: {
+                            Text(k.rawValue).font(.system(size:13,weight:.medium))
+                                .foregroundStyle(m.kind == k ? Color.accentInk : Color.muted)
+                                .padding(.horizontal,13).frame(height:29)
+                                .background(m.kind == k ? Color.accentInk.opacity(0.12) : Color.clear,in:Capsule())
+                                .contentShape(Rectangle())
+                        }
                     }
                 }
                 Spacer()
@@ -371,10 +411,43 @@ struct Gallery:View {
                     Button("清除位置筛选") { m.sourceID = nil; m.selected = nil }.foregroundStyle(Color.accentInk)
                 }.font(.caption).padding(.top,10)
             }
-            if m.section == .trash || m.section == .release || m.section == .issues {
-                Text(hint).font(.caption).foregroundStyle(Color.muted).padding(.top,10)
+            if m.section.isImageReview {
+                Text("包含自动识别和手动标记的图片。请核对后再选择，移入回收站会保留原件。")
+                    .font(.caption).foregroundStyle(Color.muted).padding(.top,10)
+            } else if m.section == .issues {
+                HStack(spacing:8) {
+                    Button { m.go(.smart) } label:{
+                        Label("返回智能整理",systemImage:"chevron.left")
+                    }.foregroundStyle(Color.accentInk).fixedSize()
+                    if let asset = shown.first(where:{ $0.id == active }) {
+                        Text(reviewHint(asset)).foregroundStyle(Color.muted).lineLimit(2)
+                    }
+                }.font(.callout).padding(.top,10)
+            } else if m.section == .trash {
+                HStack {
+                    Text(m.demo ? "演示库仅模拟删除" : "移入后可恢复，彻底删除后仅留记录")
+                        .foregroundStyle(Color.muted)
+                    Spacer()
+                    let pending = (m.cat.current.purgeHistory ?? [:]).values.filter(\.pending).count
+                    Button {
+                        showingPurgeHistory = true
+                    } label:{
+                        Label(pending > 0 ? "删除记录 · \(pending) 项待核对" : "删除记录",systemImage:"clock.arrow.circlepath")
+                    }.foregroundStyle(Color.accentInk).disabled(m.busy || m.importWorking)
+                    if !shown.isEmpty && !selecting {
+                        Button(shown.count == m.all.filter({ $0.deleted != nil }).count ? "清空回收站…" : "彻底删除当前结果…") {
+                            m.reviewTrash(Set(shown.map(\.id)))
+                        }.foregroundStyle(Color.dangerInk).disabled(m.busy || m.importWorking)
+                    }
+                }.font(.callout).padding(.top,10)
             }
-            if shown.isEmpty, let project = m.activeProject {
+            if shown.isEmpty, m.section == .trash, !m.all.contains(where:{ $0.deleted != nil }) {
+                VStack(spacing:14) {
+                    Image(systemName:"trash").font(.system(size:38))
+                    Text("回收站是空的")
+                    Button("查看全部素材") { m.go(.all) }.buttonStyle(ActionStyle()).disabled(m.busy)
+                }.frame(maxWidth:.infinity,maxHeight:.infinity).foregroundStyle(Color.muted)
+            } else if shown.isEmpty, let project = m.activeProject {
                 EmptyProjectView(m:m,project:project)
             } else if shown.isEmpty {
                 VStack(spacing:14) {
@@ -383,10 +456,15 @@ struct Gallery:View {
                     if m.all.isEmpty {
                         Text(m.demo ? "可先用示例素材体验导入。" : "选择来源后，在册会检查重复项，按拍摄年份归档。")
                             .font(.callout)
-                        Button { m.importing = true } label: { Label("导入",systemImage:"square.and.arrow.down") }
-                            .buttonStyle(ActionStyle(primary:true)).disabled(m.busy)
+                        ImportButton(m:m)
                     } else {
-                        Button("查看全部素材") { m.go(.all) }.buttonStyle(ActionStyle()).disabled(m.busy)
+                        if m.section.isImageReview {
+                            Button("返回智能整理") { m.go(.smart) }.buttonStyle(ActionStyle())
+                        } else if m.section == .issues {
+                            Button("清除筛选") { m.go(.issues) }.buttonStyle(ActionStyle()).disabled(m.busy)
+                        } else {
+                            Button("查看全部素材") { m.go(.all) }.buttonStyle(ActionStyle()).disabled(m.busy)
+                        }
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).foregroundStyle(Color.muted)
             } else {
@@ -398,42 +476,40 @@ struct Gallery:View {
                     ProgressView().controlSize(.small)
                     Text(m.progress)
                     Spacer()
-                    Button("取消") { m.job?.cancel() }.foregroundStyle(Color.accentInk)
-                } else if !selection.ids.isEmpty {
+                    if m.job != nil { Button("取消") { m.job?.cancel() }.foregroundStyle(Color.accentInk) }
+                } else if selecting {
                     Text("已选 \(selection.ids.count) 项").foregroundStyle(Color.accentInk)
+                    Divider().frame(height:14).padding(.horizontal,5)
+                    let allSelected = selection.ids.count == shown.count
+                    Button(allSelected ? "取消全选" : "全选") {
+                        replaceSelection(allSelected ? [] : Set(shown.map(\.id)))
+                    }.help("全选当前筛选结果 (⌘A)").foregroundStyle(Color.primary)
+                    Button("反选") {
+                        replaceSelection(Set(shown.map(\.id)).subtracting(selection.ids))
+                    }.foregroundStyle(Color.primary).padding(.leading,8)
                     Spacer()
-                    BatchProjectMenus(m:m,selection:selection) { creatingFor = selection }
-                        .menuStyle(.borderlessButton).fixedSize().font(.system(size:12))
-                    Button("取消选择") {
-                        viewport.surface?.stop()
-                        batch.removeAll()
-                    }
-                        .keyboardShortcut(.cancelAction).padding(.leading,10)
                 } else {
                     Image(systemName:m.demo ? "square.on.square" : "photo.stack")
                     Text(m.demo ? "演示数据" : "素材合计")
                     Text("·  "+sizeText(shown.reduce(0){ $0+$1.bytes }))
                     Spacer()
-                    if !shown.isEmpty && m.section != .trash {
+                    if !shown.isEmpty {
                         Text("拖动框选").help("从空白处拖动框选，⇧ 追加，⌘ 切换。可将选中的素材拖到左侧项目。")
                         Spacer()
                     }
-                    Button { m.panel = .cache } label:{
+                    Button { m.settingsPage = .previews } label:{
                         Label("离线预览",systemImage:"internaldrive")
                     }.foregroundStyle(Color.accentInk).help("查看本机缩略图和动态预览占用，按需补齐")
 
                 }
                 if m.grid && !shown.isEmpty {
                     Divider().frame(height:14).padding(.horizontal,3)
-                    GalleryZoomBar(layout:layout,set:zoom)
+                    GalleryZoomBar(layout:layout,set:zoom) { delta in
+                        zoom(max(1,layout.columns+delta))
+                    }
                 }
             }.font(.system(size:11)).foregroundStyle(Color.muted).frame(height:37)
         }.padding(.horizontal,24).background(Color.plane)
-            .onChange(of:scope) { _,_ in batch.removeAll() }
-            .onChange(of:m.cat.current.revision) { _,_ in batch.removeAll() }
-            .sheet(item:$creatingFor) { selection in
-                ProjectEditor(m:m,adding:selection.ids)
-            }
     }
 
     private func browser(_ shown:[Asset],active:String?,selection:ProjectSelection) -> some View {
@@ -457,6 +533,15 @@ struct Gallery:View {
                                 }
                                 Spacer()
                                 Text("\(list.count) 项").font(.caption).foregroundStyle(Color.muted)
+                                if selecting {
+                                    let ids = Set(list.map(\.id))
+                                    let complete = ids.isSubset(of:selection.ids)
+                                    Button(complete ? "取消选择" : "全选") {
+                                        replaceSelection(complete ? batch.subtracting(ids) : batch.union(ids))
+                                    }.font(.caption).foregroundStyle(Color.accentInk)
+                                        .help(complete ? "取消选择此组" : "选择此组全部素材")
+                                        .anchorPreference(key:GalleryBounds.self,value:.bounds) { .init(controls:[$0]) }
+                                }
                             }.lineLimit(1).padding(.top,compact ? 12 : 21).padding(.bottom,compact ? 8 : 13)
                             LazyVGrid(columns:tracks,spacing:m.grid ? (compact ? 7 : 18) : 5) {
                                 ForEach(list) { a in
@@ -467,14 +552,16 @@ struct Gallery:View {
                     }.padding(.bottom,24).padding(.horizontal,12)
                         .frame(minHeight:size.size.height,alignment:.topLeading)
                         .overlayPreferenceValue(GalleryBounds.self) { bounds in
-                            if !m.busy && m.section != .trash {
+                            if !m.busy && !m.importWorking {
                                 GeometryReader { proxy in
-                                    GalleryMarquee(viewport:viewport,cells:bounds.mapValues { proxy[$0] },
-                                                   selected:active == m.selected ? active : nil,batch:batch) { ids,finished in
+                                    GalleryMarquee(viewport:viewport,cells:bounds.cells.mapValues { proxy[$0] },
+                                                   controls:bounds.controls.map { proxy[$0] },
+                                                   selected:!selecting && active == m.selected ? active : nil,batch:batch) { ids,finished in
                                         focused = false
                                         batch = ids
-                                        if finished && !ids.isEmpty {
-                                            m.selected = shown.first(where:{ ids.contains($0.id) })?.id
+                                        if finished {
+                                            rangeAnchor = shown.first(where:{ ids.contains($0.id) })?.id
+                                            m.selected = rangeAnchor
                                         }
                                     }.id(m.grid)
                                 }
@@ -484,6 +571,13 @@ struct Gallery:View {
                     .onChange(of:size.size.width,initial:true) { _,width in galleryWidth = width }
                     .onChange(of:columns) { _,_ in
                         if let zoomAnchor { reader.scrollTo(zoomAnchor,anchor:.top) }
+                    }
+                    .onChange(of:m.previewing) { _,showing in
+                        if showing { focused = false; viewport.surface?.stop(); return }
+                        guard let id = m.selected else { return }
+                        if let surface = viewport.surface, let frame = surface.cells[id],
+                           surface.visibleRect.contains(frame) { return }
+                        reader.scrollTo(id,anchor:.center)
                     }
                     .simultaneousGesture(MagnifyGesture().onChanged { value in
                         guard m.grid else { return }
@@ -497,36 +591,26 @@ struct Gallery:View {
 
     @ViewBuilder private func item(_ a:Asset,active:String?,selection:ProjectSelection) -> some View {
         let checked = selection.ids.contains(a.id)
-        let selected = selection.ids.isEmpty ? a.id == active : checked
+        let selected = selecting ? checked : a.id == active
         let cell = Group {
-            if m.grid { Tile(m:m,item:a,selected:selected,layout:layout) }
+            if m.grid { Tile(m:m,item:a,selected:selected,selecting:selecting,layout:layout) }
             else { line(a,selected) }
         }.contentShape(Rectangle())
             .overlay(alignment:.bottomLeading) {
-                if checked {
-                    Image(systemName:"checkmark.circle.fill").font(.system(size:17,weight:.medium))
-                        .foregroundStyle(Color.accentInk,Color.plane)
+                if selecting && m.grid {
+                    Image(systemName:checked ? "checkmark.circle.fill" : "circle").font(.system(size:17,weight:.medium))
+                        .foregroundStyle(checked ? Color.accentInk : Color.white,Color.onAccent)
+                        .background(checked ? Color.onAccent : Color.black.opacity(0.48),in:Circle())
                         .padding(.leading,5).padding(.bottom,m.grid && !layout.compact ? 29 : 5).allowsHitTesting(false)
                 }
             }
-            .anchorPreference(key:GalleryBounds.self,value:.bounds) { [a.id:$0] }
-            .onTapGesture(count:2) {
-                if !NSEvent.modifierFlags.contains(.command) { preview(a) }
-            }
+            .anchorPreference(key:GalleryBounds.self,value:.bounds) { .init(cells:[a.id:$0]) }
+            .gesture(selecting ? nil : TapGesture(count:2).onEnded {
+                if NSEvent.modifierFlags.intersection([.command,.shift]).isEmpty { preview(a) }
+            })
             .simultaneousGesture(TapGesture().onEnded { select(a,active:active) })
             .contextMenu {
-                if checked {
-                    Text("已选 \(selection.ids.count) 项")
-                    BatchProjectMenus(m:m,selection:selection) { creatingFor = selection }
-                } else {
-                    Button("预览") { preview(a) }
-                    Button(a.favorite ? "取消收藏" : "加入收藏") { m.toggleStar(a) }
-                    if a.deleted == nil {
-                        ProjectActions(m:m,a:a) { creatingFor = ProjectSelection([a]) }
-                    }
-                    Divider()
-                    Button(a.deleted == nil ? "标记全局删除" : "恢复素材") { m.mark(a) }
-                }
+                actions(a,selection:selection,checked:checked)
             }
         if a.deleted == nil && !m.busy {
             cell.draggable(ProjectDrag(m:m,ids:checked ? selection.ids : [a.id])) {
@@ -538,36 +622,99 @@ struct Gallery:View {
             cell
         }
     }
+    @ViewBuilder private func actions(_ a:Asset,selection:ProjectSelection,checked:Bool) -> some View {
+        let ids:Set<String> = checked ? selection.ids : [a.id]
+        let allStarred = ids.isSubset(of:m.all.lazy.filter(\.favorite).map(\.id))
+        if checked { Text("已选 \(ids.count) 项") }
+        Button("预览") { preview(a) }
+        Button(checked ? "取消选择此项" : (selecting ? "加入选择" : "选择")) {
+            replaceSelection(checked ? batch.subtracting([a.id]) : batch.union([a.id]))
+        }.disabled(m.busy || m.importWorking)
+        Divider()
+        if a.deleted == nil {
+            Button(allStarred ? "取消收藏" : "加入收藏") { m.setFavorite(!allStarred,for:ids) }
+                .disabled(m.busy || m.importWorking)
+            if checked {
+                BatchProjectMenus(m:m,selection:selection) { creatingFor = selection }
+            } else {
+                ProjectActions(m:m,a:a) { creatingFor = ProjectSelection([a]) }
+            }
+            Divider()
+            Button(role:.destructive) { m.mark(ids,restoring:false) } label:{
+                Label(ids.count > 1 ? "将 \(ids.count) 项移入回收站…" : "移入回收站…",systemImage:"trash")
+            }.disabled(m.busy || m.importWorking)
+        } else {
+            Button(ids.count > 1 ? "恢复 \(ids.count) 项素材" : "恢复素材") { m.mark(ids,restoring:true) }
+                .disabled(m.busy || m.importWorking)
+            Button(ids.count > 1 ? "彻底删除 \(ids.count) 项…" : "彻底删除…",role:.destructive) {
+                m.reviewTrash(ids)
+            }.disabled(m.busy || m.importWorking)
+        }
+    }
+
+    private func finishSelection() {
+        viewport.surface?.stop()
+        selectionMode = false
+        rangeAnchor = nil
+        batch.removeAll()
+    }
+    private func replaceSelection(_ ids:Set<String>) {
+        focused = false
+        selectionMode = true
+        batch = ids
+        rangeAnchor = m.visible.first(where:{ ids.contains($0.id) })?.id
+        m.selected = rangeAnchor
+    }
     private func select(_ asset:Asset,active:String?) {
         focused = false
-        guard NSEvent.modifierFlags.contains(.command), asset.deleted == nil, !m.busy else {
-            batch.removeAll()
+        let flags = NSEvent.modifierFlags
+        guard !m.busy, !m.importWorking, selecting || flags.contains(.command) || flags.contains(.shift) else {
+            finishSelection()
             m.selected = asset.id
             return
         }
-        if batch.isEmpty, let active, active == m.selected { batch.insert(active) }
-        if batch.remove(asset.id) == nil {
-            batch.insert(asset.id)
+        let anchor = rangeAnchor ?? (selecting ? nil : active)
+        if flags.contains(.shift), let anchor {
+            let ids = m.visible.map(\.id)
+            if let start = ids.firstIndex(of:anchor), let end = ids.firstIndex(of:asset.id) {
+                batch.formUnion(ids[min(start,end)...max(start,end)])
+                rangeAnchor = anchor
+                m.selected = asset.id
+                return
+            }
+        }
+        if !selecting, let active, active == m.selected { batch.insert(active) }
+        rangeAnchor = asset.id
+        if batch.insert(asset.id).inserted {
             m.selected = asset.id
         } else {
-            m.selected = batch.first
+            batch.remove(asset.id)
+            m.selected = m.visible.first(where:{ batch.contains($0.id) })?.id
         }
     }
     private func preview(_ asset:Asset) {
-        batch.removeAll()
         m.selected = asset.id
-        m.panel = .preview
+        let order = batch.contains(asset.id) ? m.visible.compactMap { batch.contains($0.id) ? $0.id : nil } : nil
+        m.panel = .preview(order)
     }
-    var hint:String {
-        switch m.section {
-        case .trash: return "删除标记会跟随素材，所有原件均保留。"
-        case .issues: return "请核对拍摄日期、缺失组件、冲突版本或仅凭同名配对的实况照片。"
-        default: return m.cat.windowSummary
+    private func reviewHint(_ asset:Asset) -> String {
+        if asset.locations.isEmpty { return "只找到历史记录，请在存储管理中重新盘点原件位置。" }
+        if asset.dateDisputed { return "请在素材详情中确认拍摄年份。" }
+        if asset.conflict { return "请对照原件，核对版本和实况照片配对。" }
+        for location in asset.locations {
+            if let part = asset.missingComponent(at:location) {
+                return "还没找到完整副本，请确认是否保留了配套的 "+part+" 文件。"
+            }
         }
+        return "请在素材详情中核对组成文件。"
     }
     func line(_ a:Asset,_ selected:Bool) -> some View {
         HStack(spacing:12) {
-            MediaFrame(asset:a,store:m.store,revision:m.previewRevision).frame(width:68,height:44).clipShape(RoundedRectangle(cornerRadius:5))
+            if selecting {
+                Image(systemName:selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size:17)).foregroundStyle(selected ? Color.accentInk : Color.muted)
+            }
+            MediaFrame(asset:a,store:m.store,fit:m.section.showWholeImage,revision:m.previewRevision).frame(width:68,height:44).clipShape(RoundedRectangle(cornerRadius:5))
             Text(a.name).lineLimit(1)
             Spacer()
             Text(sizeText(a.bytes)).foregroundStyle(Color.muted)

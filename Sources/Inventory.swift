@@ -117,5 +117,25 @@ extension Source {
     }
     var remote:Bool { medium == .cloud || medium == .network || medium == .phone }
     var lastCheck:Date? { inventory?.date ?? (copies.isEmpty ? nil : scanned) }
-    var verifiedIndex:Bool { inventory == nil && !copies.isEmpty }
+    var verifiedIndex:Bool { !isApplePhotos && inventory == nil && !copies.isEmpty }
+}
+
+// Repeat only an established directory check. A listing, a different account
+// or a manual report must never silently turn into a read of the originals.
+enum BackupRecheck {
+    case example, directory, contents, chooseEvidence
+}
+
+extension Source {
+    func recheckMode(in catalog:Catalog) -> BackupRecheck {
+        if catalog.demo { return .example }
+        guard !isManagedOriginals, remote, !path.isEmpty,
+              inventory?.aliScope == nil,
+              annualChecks?.keys.contains(where:{ activeManual($0) != nil }) != true else { return .chooseEvidence }
+        if inventory?.origin == "目录清单" { return .directory }
+        guard verifiedIndex, medium != .cloud, catalog.group(groupID)?.medium != .cloud else {
+            return .chooseEvidence
+        }
+        return .contents
+    }
 }

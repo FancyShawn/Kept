@@ -9,8 +9,8 @@ extension Tier {
     var tint:Color {
         switch self {
         case .hot: return .warn
-        case .cold: return Color(red:0.46,green:0.74,blue:1)
-        case .disaster: return Color(red:0.71,green:0.64,blue:1)
+        case .cold: return .diskBlue
+        case .disaster: return .diskPurple
         case .other: return .accentInk
         }
     }
@@ -18,7 +18,7 @@ extension Tier {
 
 private enum StorageSheet:Identifiable {
     case group(StorageGroup), medium(Source), inventory(Source), manual(Source), audit(Source)
-    case hotStorage, optimize
+    case optimize, year(Int)
     var id:String {
         switch self {
         case .group(let value): return "group:"+value.id.rawValue
@@ -26,8 +26,8 @@ private enum StorageSheet:Identifiable {
         case .manual(let value): return "manual:"+value.id
         case .audit(let value): return "audit:"+value.id
         case .inventory(let value): return "inventory:"+value.id
-        case .hotStorage: return "hot-storage"
         case .optimize: return "optimize"
+        case .year(let year): return "year:"+String(year)
         }
     }
 }
@@ -35,23 +35,41 @@ struct StorageCenter:View {
     @ObservedObject var m:Model
     @State private var editor:StorageSheet?
     @State private var hovered:GroupID?
+    @State private var showingSpace = false
+    @State private var details:(group:GroupID,gap:BackupGap)?
     private var allOpen:Bool { m.cat.groups.allSatisfy { m.expandedGroups.contains($0.id) } }
+    private var showsCoverage:Bool { !m.cat.photoLibrary || m.cat.hasBackupTarget }
+    private var canViewSpace:Bool { m.cat.hasBackupTarget || m.cat.hotSettings != nil }
 
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
             HStack(spacing:12) {
                 Text("存储管理").font(.system(size:24,weight:.bold))
-                Label("按需访问",systemImage:"moon.zzz").font(.callout).foregroundStyle(Color.accentInk)
-                    .padding(.vertical,5).padding(.horizontal,9).background(Color.accentInk.opacity(0.10),in:Capsule())
-                    .help("浏览和统计仅读取 Mac 本地记录。不会自动探测 NAS 或复制外部快照。")
+                if m.cat.hasBackupTarget {
+                    Label("按需访问",systemImage:"moon.zzz").font(.callout).foregroundStyle(Color.accentInk)
+                        .padding(.vertical,5).padding(.horizontal,9).background(Color.accentInk.opacity(0.10),in:Capsule())
+                        .help("浏览和统计仅读取 Mac 本地记录，不会自动探测 NAS。")
+                }
                 Spacer()
                 if !m.demo && (!m.existingLocations.isEmpty || m.undoDirectory != nil) {
                     Button("已有位置") { m.proposed = nil; m.panel = .folder }.buttonStyle(ActionStyle())
                         .help("查看已登记的目录，核对硬盘或调整归属")
                 }
-                Button("新建存储组") {
-                    editor = .group(m.cat.photoLibrary ? StorageGroup(tier:.cold,medium:.network) : StorageGroup())
-                }.buttonStyle(ActionStyle())
+                if m.cat.photoLibrary {
+                    Menu {
+                        Button("NAS 归档…") { newBackup(.network) }
+                        Button("云盘备份…") { newBackup(.cloud) }
+                        Divider()
+                        Button("手机自动备份目录…") { newBackup(.phone) }
+                    } label: {
+                        Label("新建存储组",systemImage:"plus").font(.system(size:13,weight:.medium))
+                    }.menuStyle(.borderlessButton).fixedSize()
+                        .padding(.horizontal,12).frame(height:34)
+                        .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                        .help("按需添加 NAS、云盘或手机自动备份目录，保存规则后再接入位置")
+                } else {
+                    Button("新建存储组") { editor = .group(StorageGroup()) }.buttonStyle(ActionStyle())
+                }
                 if !m.cat.photoLibrary {
                     Button { addLocation(m.cat.firstGroup) } label:{ Label("添加文件位置",systemImage:"plus") }
                         .buttonStyle(ActionStyle(primary:true))
@@ -60,40 +78,60 @@ struct StorageCenter:View {
             if let settings = m.cat.hotSettings {
                 hotSummary(settings).padding(.top,18).disabled(m.busy || m.importWorking)
             }
-            HStack(spacing:12) {
-                Text(summary).monospacedDigit()
-                Spacer()
-                Button {
-                    m.expandedGroups = allOpen ? [] : Set(m.cat.groups.map(\.id))
-                } label:{
-                    Label(allOpen ? "全部收起" : "全部展开",systemImage:allOpen ? "chevron.up" : "chevron.down")
-                }
-            }.font(.system(size:13)).foregroundStyle(Color.muted).padding(.top,22).padding(.bottom,14)
             ScrollView {
+                HStack(spacing:16) {
+                    Text(summary).monospacedDigit()
+                    Spacer()
+                    if canViewSpace {
+                        Button { showingSpace.toggle() } label:{
+                            Label(showingSpace ? "收起空间" : "查看空间",systemImage:"internaldrive")
+                        }.foregroundStyle(Color.accentInk)
+                    }
+                    Button {
+                        m.expandedGroups = allOpen ? [] : Set(m.cat.groups.map(\.id))
+                    } label:{
+                        Label(allOpen ? "全部收起" : "全部展开",systemImage:allOpen ? "chevron.up" : "chevron.down")
+                    }
+                }.font(.system(size:13)).foregroundStyle(Color.muted).padding(.top,22).padding(.bottom,14)
+                if showingSpace && canViewSpace {
+                    SpaceReview(m:m, optimize:{ editor = .optimize }, showDetail:{ editor = .year($0) })
+                        .padding(.bottom,18)
+                }
                 VStack(alignment:.leading,spacing:0) {
                     HStack(spacing:16) {
                         Text("存储组与位置").padding(.leading,25).frame(maxWidth:.infinity,alignment:.leading)
-                        Text("备份范围").frame(maxWidth:.infinity,alignment:.leading)
-                        Text(m.cat.photoLibrary ? "上次校验覆盖率" : "上次清单").frame(width:122,alignment:.leading)
-                        Text("待处理").frame(width:108,alignment:.center)
+                        Text(showsCoverage ? "备份范围" : "存储范围").frame(maxWidth:.infinity,alignment:.leading)
+                        if showsCoverage {
+                            Text(m.cat.photoLibrary ? "上次校验覆盖率" : "上次清单").frame(width:122,alignment:.leading)
+                        }
+                        if !m.cat.localStorageOnly { Text(showsCoverage ? "状态" : "位置").frame(width:108) }
                         Text("规则").frame(width:58)
                     }.font(.system(size:12,weight:.medium)).foregroundStyle(Color.muted)
-                        .padding(.horizontal,18).frame(height:41).background(Color.white.opacity(0.035))
+                        .padding(.horizontal,18).frame(height:41).background(Color.surface.opacity(0.55))
                     ForEach(m.cat.groups) { group in
                         Divider()
                         groupRow(group)
                     }
                 }.background(Color.shelf).clipShape(RoundedRectangle(cornerRadius:14))
                     .overlay { RoundedRectangle(cornerRadius:14).strokeBorder(Color.edge) }
-                HStack {
-                    Text(m.cat.photoLibrary ? "按图库中适用的素材统计。离线保留上次结果，清单匹配不计入完整校验。" : "文件库仅按位置盘点文件名和大小，备份范围为规划，不计算已验证覆盖率。")
-                    Spacer()
-                }.font(.callout).foregroundStyle(Color.muted).padding(.top,9).padding(.leading,3)
+                if !m.cat.photoLibrary {
+                    Text("文件库仅按位置盘点文件名和大小，备份范围为规划，不计算已验证覆盖率。")
+                        .font(.callout).foregroundStyle(Color.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,9)
+                }
             }.padding(.bottom,12)
-            Divider()
-            footer.frame(minHeight:58)
+            if !m.cat.localStorageOnly || m.busy || m.demo {
+                Divider()
+                footer.frame(minHeight:58)
+            }
         }.padding(.horizontal,26).background(Color.plane)
             .onAppear { m.refreshDisks() }
+            .onChange(of:m.cat.current.id) { _,_ in details = nil }
+            .onChange(of:m.cat.current.revision) { _,_ in
+                if let selection = details, let group = m.cat.group(selection.group),
+                   !m.all.contains(where:{ BackupGap($0,in:group,year:m.current) == selection.gap }) {
+                    details = nil
+                }
+            }
             .sheet(item:$editor) { item in
                 switch item {
                 case .group(let g): GroupEditor(m:m,draft:g)
@@ -101,8 +139,8 @@ struct StorageCenter:View {
                 case .manual(let s): ManualSyncPanel(m:m,source:s)
                 case .audit(let s): DirectoryAuditPanel(m:m,source:s)
                 case .inventory(let s): InventoryEditor(m:m,source:s)
-                case .hotStorage: HotSettingsView(m:m)
                 case .optimize: HotOptimizationView(m:m).interactiveDismissDisabled(m.importWorking)
+                case .year(let year): YearReviewDetails(m:m,detailYear:year)
                 }
             }
     }
@@ -119,8 +157,7 @@ struct StorageCenter:View {
                     .foregroundStyle(Color.muted).font(.callout).lineLimit(2)
             }
             Spacer()
-            Button("热存储设置") { editor = .hotStorage }.buttonStyle(ActionStyle())
-            Button("优化存储空间") { editor = .optimize }.buttonStyle(ActionStyle())
+            Button("热存储设置") { m.settingsPage = .storage }.buttonStyle(ActionStyle())
         }.padding(.horizontal,18).padding(.vertical,14)
             .background(Color.shelf,in:RoundedRectangle(cornerRadius:14))
             .overlay { RoundedRectangle(cornerRadius:14).strokeBorder(Color.edge) }
@@ -145,16 +182,17 @@ struct StorageCenter:View {
                 Button("取消扫描") { m.job?.cancel() }.foregroundStyle(Color.accentInk)
             } else if m.demo {
                 Image(systemName:"info.circle")
-                Text(m.cat.photoLibrary ? "展开云盘或 NAS 可体验「手动同步」。切换到个人库后可接入真实位置。" : "在个人库中选择文件库，接入目录后即可手动盘点。")
+                Text(m.cat.photoLibrary ? "「重新校验」只核对演示数据，不会连接实际设备。" : "在个人库中选择文件库，接入目录后即可手动盘点。")
                 Spacer()
                 Button("配置个人库") { m.perform { try m.openLibrary(false); m.managing = true } }
                     .foregroundStyle(Color.accentInk)
             } else {
                 Image(systemName:"lock")
                 if m.cat.photoLibrary {
-                    Text("盘点目标后，点「手动同步」查看每年的补传清单。浏览时不访问远程目录。")
+                    Text(m.cat.hasBackupTarget ?
+                         "手动补传后点「重新校验」。离线保留上次结果，清单匹配不计入完整校验。" :
+                         "点「接入备份」选择目录或登记云盘。")
                     Spacer()
-                    Button("备份与空间") { m.panel = .years }.foregroundStyle(Color.accentInk)
                 } else {
                     Text("文件库只记录相对路径和大小。浏览时不访问远程目录。")
                     Spacer()
@@ -162,6 +200,17 @@ struct StorageCenter:View {
                 }
             }
         }.font(.callout).foregroundStyle(Color.muted)
+    }
+
+    private func newBackup(_ medium:Medium) {
+        var group = StorageGroup.backup(medium)
+        let base = group.name
+        var number = 2
+        while m.cat.groups.contains(where:{ $0.name == group.name }) {
+            group.name = base+" "+String(number)
+            number += 1
+        }
+        editor = .group(group)
     }
 
     private func addLocation(_ group:StorageGroup) {
@@ -177,7 +226,8 @@ struct StorageCenter:View {
 
     private func groupRow(_ g:StorageGroup) -> some View {
         let media = m.cat.sources.filter { $0.groupID == g.id }
-        let coverage = GroupCoverage(g,assets:m.all,year:m.current)
+        let coverage = showsCoverage ? GroupCoverage(g,assets:m.all,year:m.current) : nil
+        let targets = media.filter { $0.remote && !$0.isManagedOriginals && m.cat.photoLibrary }
         let expanded = m.expandedGroups.contains(g.id)
         let policyLabel = m.cat.photoLibrary ? g.summary(m.current) : (g.scope == .all ? "全部文件" : "仅记录")
         let names = media.map { s in
@@ -211,17 +261,24 @@ struct StorageCenter:View {
                             Text(policyLabel).lineLimit(2).help(policyLabel)
                             Text(g.tier.rawValue).font(.callout).foregroundStyle(Color.muted)
                         }.frame(maxWidth:.infinity,alignment:.leading)
-                        coverageBar(g,coverage).frame(width:122,alignment:.leading)
+                        if let coverage {
+                            coverageBar(g,coverage).frame(width:122,alignment:.leading)
+                        }
                     }.frame(minHeight:92).contentShape(Rectangle())
                 }.accessibilityLabel((expanded ? "收起 " : "展开 ")+g.name+"，"+names+"，"+policyLabel)
                 if media.isEmpty && !m.demo && canAddLocation(g) {
                     Button(m.cat.photoLibrary ? "接入备份" : "接入文件位置") { addLocation(g) }
                         .foregroundStyle(Color.accentInk).frame(width:108)
                 } else if !m.demo && media.count == 1, let first = media.first,
-                          !first.isManagedOriginals && first.lastCheck == nil && (!m.cat.photoLibrary || first.remote) {
+                          !first.isManagedOriginals && first.lastCheck == nil && first.latestManual == nil && (!m.cat.photoLibrary || first.remote) {
                     Button("盘点") { editor = .inventory(first) }.frame(width:108).foregroundStyle(Color.accentInk)
-                } else {
-                    actions(coverage,in:g).frame(width:108)
+                } else if let coverage {
+                    VStack(spacing:5) {
+                        actions(coverage,in:g,backup:!targets.isEmpty,expanded:expanded)
+                        if !expanded && !targets.isEmpty { recheckButton(targets) }
+                    }.frame(width:108)
+                } else if !m.cat.localStorageOnly {
+                    Text("\(media.count) 个位置").frame(width:108).foregroundStyle(Color.muted)
                 }
                 if media.contains(where:\.isManagedOriginals) {
                     Text("热存储").font(.caption).foregroundStyle(Color.muted).frame(width:58)
@@ -230,11 +287,18 @@ struct StorageCenter:View {
                         .frame(width:58).help("编辑"+g.name+"的规则").accessibilityLabel("编辑规则 "+g.name)
                 }
             }.padding(.horizontal,18)
-                .background(hovered == g.id ? Color.white.opacity(0.028) : .clear)
+                .background(hovered == g.id ? Color.surface : .clear)
                 .onHover { inside in hovered = inside ? g.id : nil }
+            if let details, details.group == g.id, !targets.isEmpty {
+                BackupDetails(group:g,gap:details.gap,assets:m.all,year:m.current)
+            }
             if expanded {
                 VStack(spacing:0) {
-                    ForEach(media) { s in location(s) }
+                    if media.contains(where:\.isApplePhotos) {
+                        deviceLocations(media)
+                    } else {
+                        ForEach(media) { s in location(s) }
+                    }
                     if (!media.isEmpty || m.demo) && canAddLocation(g) {
                         HStack {
                             Button { addLocation(g) } label:{
@@ -244,7 +308,7 @@ struct StorageCenter:View {
                         }.frame(height:40)
                     }
                 }.padding(.leading,45).padding(.trailing,18).padding(.vertical,6)
-                    .background(Color.black.opacity(0.15))
+                    .background(Color.plane)
             }
         }.disabled(m.busy)
     }
@@ -277,17 +341,24 @@ struct StorageCenter:View {
             VStack(alignment:.leading,spacing:5) {
                 Text("未核实").foregroundStyle(Color.muted)
                 if media.contains(where:{ $0.inventory != nil || $0.annualChecks?.values.contains(where:{ $0.currentReceipt != nil }) == true }) {
-                    Text("清单匹配 \(count.listed*100/count.total)%").font(.caption).foregroundStyle(Color.cyan)
+                    Text("清单匹配 \(count.listed*100/count.total)%").font(.caption).foregroundStyle(Color.infoInk)
                 }
             }
         }
     }
 
-    @ViewBuilder private func actions(_ count:GroupCoverage,in group:StorageGroup) -> some View {
+    // Coverage belongs to the whole group. Show secondary evidence only when expanded.
+    @ViewBuilder private func actions(_ count:GroupCoverage,in group:StorageGroup,backup:Bool,expanded:Bool) -> some View {
         VStack(spacing:7) {
-            if count.listed > 0 { gapButton(group,.listed,count.listed) }
-            if count.missing > 0 { gapButton(group,.missing,count.missing) }
-            if count.unknown > 0 { gapButton(group,.unknown,count.unknown) }
+            if count.missing > 0 {
+                gapButton(group,.missing,count.missing,backup ? "待备份" : "待补齐")
+            }
+            if count.unknown > 0 && (expanded || count.missing == 0) {
+                gapButton(group,.unknown,count.unknown,"未核实")
+            }
+            if count.listed > 0 && (expanded || count.missing + count.unknown == 0) {
+                gapButton(group,.listed,count.listed,"清单匹配")
+            }
             if count.complete == count.total {
                 if count.total == 0 { Text("—").foregroundStyle(Color.muted) }
                 else { Label("完整",systemImage:"checkmark.circle").foregroundStyle(Color.accentInk) }
@@ -295,26 +366,83 @@ struct StorageCenter:View {
         }
     }
 
-    private func gapButton(_ group:StorageGroup,_ gap:BackupGap,_ count:Int) -> some View {
-        Button {
-            m.go(.needs)
-            m.groupFilter = (group.id,gap)
-        } label:{
-            HStack(spacing:5) {
-                Text("\(gap.rawValue) \(count)").monospacedDigit()
-                Image(systemName:"chevron.right").font(.caption2)
-            }.lineLimit(1).minimumScaleFactor(0.8).frame(minHeight:22).contentShape(Rectangle())
-        }.foregroundStyle(gap == .missing ? Color.warn : gap == .listed ? Color.cyan : Coverage.unknown.color)
+    @ViewBuilder private func recheckButton(_ targets:[Source]) -> some View {
+        if let first = targets.first, targets.count == 1 {
+            Button("重新校验") { recheck(first) }
+                .foregroundStyle(Color.accentInk)
+                .help(recheckHint(first)).accessibilityLabel("重新校验 "+first.name)
+                .disabled(m.importWorking)
+        } else if !targets.isEmpty {
+            Menu("重新校验") {
+                ForEach(targets) { source in
+                    Button(source.name) { recheck(source) }.help(recheckHint(source))
+                }
+            }.menuStyle(.borderlessButton).fixedSize().disabled(m.importWorking)
+        }
     }
 
-    private func location(_ s:Source) -> some View {
+    private func recheckHint(_ source:Source) -> String {
+        switch source.recheckMode(in:m.cat) {
+        case .example: return "仅核对演示数据"
+        case .contents: return "重新读取这个位置的原件并校验内容，可能唤醒硬盘"
+        case .directory: return "重新读取目录清单，可能唤醒硬盘。不会读取原片内容"
+        case .chooseEvidence: return "选择新的清单或可访问的目录"
+        }
+    }
+
+    private func recheck(_ source:Source) {
+        m.recheck(source) { editor = .inventory($0) }
+    }
+
+    private func gapButton(_ group:StorageGroup,_ gap:BackupGap,_ count:Int,_ title:String) -> some View {
+        let label = "\(title) \(count) 项"
+        let backup = m.cat.photoLibrary && m.cat.sources.contains { $0.groupID == group.id && $0.remote && !$0.isManagedOriginals }
+        let open = details?.group == group.id && details?.gap == gap
+        return Button {
+            if backup {
+                details = open ? nil : (group.id,gap)
+            } else {
+                m.go(.needs)
+                m.groupFilter = (group.id,gap)
+            }
+        } label:{
+            HStack(spacing:5) {
+                Text(label).monospacedDigit()
+                Image(systemName:open ? "chevron.down" : "chevron.right").font(.caption2)
+            }.lineLimit(1).minimumScaleFactor(0.8).frame(minHeight:22).contentShape(Rectangle())
+        }.foregroundStyle(gap == .missing ? Color.warn : gap == .listed ? Color.infoInk : Coverage.unknown.color)
+            .accessibilityLabel(group.name+"，"+label)
+            .help(group.name+" · "+label+"。查看上次记录，不访问设备。")
+    }
+
+    private func deviceLocations(_ media:[Source]) -> some View {
+        let groups = Dictionary(grouping:media) { $0.diskUUID ?? MountedDisk.root(of:$0.path) ?? "Mac" }
+        let keys = groups.keys.sorted { a,b in a != b && (a == "Mac" || (b != "Mac" && a < b)) }
+        return ForEach(keys,id:\.self) { key in
+            if let rows = groups[key], let first = rows.first {
+                if rows.contains(where:\.isApplePhotos) {
+                    let title = m.disks.first { $0.uuid == key }?.name ?? first.photoDeviceName
+                    Label(title,systemImage:key == "Mac" ? "laptopcomputer" : "externaldrive")
+                        .font(.headline).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,9)
+                    ForEach(rows) { source in
+                        if source.isApplePhotos { AppleLocationRow(m:m,source:source).padding(.leading,20) }
+                        else { location(source,grouped:true).padding(.leading,20) }
+                    }
+                } else {
+                    ForEach(rows) { source in location(source) }
+                }
+            }
+        }
+    }
+
+    private func location(_ s:Source,grouped:Bool = false) -> some View {
         let bound = m.demo || !s.path.isEmpty
         return HStack(spacing:12) {
             Image(systemName:s.symbol).font(.system(size:15)).frame(width:28).foregroundStyle(Color.muted)
             Group {
                 VStack(alignment:.leading,spacing:4) {
                     HStack {
-                        Text(s.name).fontWeight(.medium)
+                        Text(grouped && s.isManagedOriginals ? "在册原件" : s.name).fontWeight(.medium)
                         if let device = m.cat.device(s.deviceID) {
                             Text(device.name).font(.caption).foregroundStyle(Color.accentInk)
                                 .padding(.horizontal,7).padding(.vertical,2).background(Color.accentInk.opacity(0.08),in:Capsule())
@@ -324,8 +452,8 @@ struct StorageCenter:View {
                         Text(s.medium == .mac ? "管理中心" : "托管原件").font(.caption).foregroundStyle(Color.muted)
                     } else if let year = s.latestManual, let run = s.annualChecks?[year], (run.observed ?? run.started) > (s.lastCheck ?? .distantPast) {
                         let period = year == 0 ? ArchiveRule.undated : "\(year) 年"
-                        let status = run.currentReceipt != nil ? "查看复核结果" : (run.observed == nil ? "待手动处理" : "待复核")
-                        Text("手动同步 · \(period) · \(status)")
+                        let status = run.currentReceipt != nil ? "已记录清单" : "待校验"
+                        Text("年度校验 · \(period) · \(status)")
                             .font(.caption).foregroundStyle(Color.muted)
                     } else if !m.demo, let date = s.lastCheck {
                         Text((s.inventory?.origin ?? "完整校验")+" · "+date.formatted(date:.numeric,time:.shortened))
@@ -354,11 +482,20 @@ struct StorageCenter:View {
                 Button("目录检查") { editor = .audit(s) }.help("用上次盘点或扫描检查项目和年度目录")
             }
             if s.remote && !s.isManagedOriginals && m.cat.photoLibrary {
-                Button(s.latestManual == nil ? "手动同步" : "继续核对") { editor = .manual(s) }
-                    .foregroundStyle(Color.accentInk).help("按自然年生成核对单，用官方客户端传输后再复核")
-            }
-            if !m.demo && !s.isManagedOriginals {
-                if !m.cat.photoLibrary || s.remote || s.inventory != nil {
+                if s.latestManual != nil {
+                    Button("年度记录") { editor = .manual(s) }
+                }
+                if !m.demo && s.lastCheck == nil && s.latestManual == nil {
+                    Button("盘点") { editor = .inventory(s) }.foregroundStyle(Color.accentInk)
+                } else {
+                    recheckButton([s])
+                    if !m.demo && [.contents,.directory].contains(s.recheckMode(in:m.cat)) {
+                        Button { editor = .inventory(s) } label:{ Image(systemName:"ellipsis.circle") }
+                            .help("更改校验方式").accessibilityLabel("更改校验方式")
+                    }
+                }
+            } else if !m.demo && !s.isManagedOriginals {
+                if !m.cat.photoLibrary || s.inventory != nil {
                     Button("盘点") { editor = .inventory(s) }.foregroundStyle(Color.accentInk)
                 } else if bound {
                     Button("重新核对") { m.scan(s) }.foregroundStyle(Color.accentInk)
@@ -401,7 +538,16 @@ struct GroupEditor: View {
                 }.pickerStyle(.segmented).labelsHidden() }
                 GridRow { Text("默认类型"); Picker("",selection:$draft.medium) {
                     ForEach(allowedMedia,id:\.self) { Label($0.rawValue,systemImage:$0.icon).tag($0) }
-                }.labelsHidden().disabled(allowedMedia.count == 1) }
+                }.labelsHidden().disabled(allowedMedia.count == 1)
+                    .onChange(of:draft.medium) { old,medium in
+                        guard !existing, m.cat.photoLibrary else { return }
+                        let preset = StorageGroup.backup(medium)
+                        if draft.name == StorageGroup.backup(old).name { draft.name = preset.name }
+                        draft.tier = preset.tier
+                        draft.scope = preset.scope
+                        draft.requireXMP = preset.requireXMP
+                    }
+                }
                 GridRow { Text("备份范围"); Picker("",selection:$draft.scope) {
                     ForEach(scopes,id:\.self) { scope in
                         Text(scope == .tagged ? "沿用原规则" : scope == .optional ? "仅记录" : scope.rawValue).tag(scope)
@@ -415,6 +561,10 @@ struct GroupEditor: View {
                 Toggle("已知的 XMP 也必须齐全",isOn:$draft.requireXMP)
                 Text(draft.summary(m.current)).foregroundStyle(Color.accentInk)
                 Text(explanation).font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                if !existing {
+                    Text("保存规则后，点「接入备份」选择目录或登记云盘。在册不会自动连接或上传。")
+                        .font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                }
             } else {
                 Text("范围为备份规划。当前只盘点普通文件，未验证副本内容。").foregroundStyle(Color.muted)
             }
@@ -433,7 +583,7 @@ struct GroupEditor: View {
     var explanation:String {
         switch draft.scope {
         case .recent: return "当年计入保留期。更早的副本满足其他组要求后，才会出现在可释放清单。"
-        case .phone: return "自动计入手机拍摄的素材和在手机备份中核对过的原件。"
+        case .phone: return "用于核对手机已自动上传的目录，只检查手机拍摄或进入过手机图库的素材。与归档目录在同一台 NAS 上时，仍只算一台设备。"
         case .tagged: return "保留这个存储组原来的备份范围。"
         case .optional: return "显示副本，但不要求补齐。可用于临时中转目录。"
         case .all: return "每项素材都要在此组有一份完整副本。用途用于区分热数据、冷备和容灾，检查以覆盖范围为准。"
@@ -449,7 +599,13 @@ struct GroupEditor: View {
         if remove { value.groups.removeAll { $0.id == draft.id } }
         else if let i = value.groups.firstIndex(where:{$0.id == draft.id}) { value.groups[i] = draft }
         else { value.groups.append(draft) }
-        do { try m.commit(value); dismiss(); m.note("存储规则已更新") }
+        let creating = !existing && !remove && value.photoLibrary
+        do {
+            try m.commit(value)
+            if creating { m.expandedGroups.insert(draft.id) }
+            dismiss()
+            m.note(creating ? "存储组已创建，点「接入备份」添加位置" : "存储规则已更新")
+        }
         catch { failure = error.localizedDescription }
     }
 }
@@ -597,13 +753,20 @@ struct InventoryEditor:View {
     @ObservedObject var m:Model
     let source:Source
     @Environment(\.dismiss) private var dismiss
-    @State private var useAli = true
+    @State private var useAli:Bool
     @State private var relativeToLibrary = false
+
+    init(m:Model,source:Source) {
+        self.m = m
+        self.source = source
+        _useAli = State(initialValue:source.inventory?.aliScope != nil ||
+            (source.path.isEmpty && source.inventory == nil && !m.aliAppID.isEmpty))
+    }
 
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             HStack {
-                Text("盘点 · "+source.name).font(.title2.bold()).lineLimit(1)
+                Text((source.lastCheck == nil && source.latestManual == nil ? "盘点 · " : "重新校验 · ")+source.name).font(.title2.bold()).lineLimit(1)
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -641,10 +804,14 @@ struct InventoryEditor:View {
                     Text("路径示例　"+(relativeToLibrary ? "" : m.cat.current.name+"/")+"年度/2022/旅行/a.jpg")
                         .font(.caption).foregroundStyle(Color.muted)
                 }
+                if m.cat.photoLibrary && source.remote {
+                    Text("手工补传后，请使用目标位置最新的完整清单。").font(.callout).foregroundStyle(Color.muted)
+                }
                 Button("导入 JSON 文件清单…") {
                     let panel = NSOpenPanel()
                     panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
                     panel.allowedContentTypes = [.json]
+                    panel.message = "请选择「"+source.name+"」最新的完整文件清单，勿使用来源目录或单个年份的清单。"
                     guard panel.runModal() == .OK, let url = panel.url else { return }
                     start(.json(url,relativeToLibrary:relativeToLibrary))
                 }.buttonStyle(ActionStyle())
@@ -662,5 +829,45 @@ struct InventoryEditor:View {
     func start(_ request:InventoryRequest) {
         dismiss()
         m.inventory(source,request:request)
+    }
+}
+
+// Expand only the selected status. Reading this list uses the saved catalog,
+// never thumbnails, Finder, or a network volume.
+private struct BackupDetails:View {
+    let group:StorageGroup
+    let gap:BackupGap
+    let assets:[Asset]
+    let year:Int
+
+    var body:some View {
+        let items = assets.filter { BackupGap($0,in:group,year:year) == gap }
+        if !items.isEmpty {
+            VStack(alignment:.leading,spacing:8) {
+                Text(explanation).font(.callout).foregroundStyle(Color.muted)
+                ScrollView {
+                    LazyVStack(spacing:0) {
+                        ForEach(items) { asset in
+                            let row = asset.backupDetail(in:group,gap:gap)
+                            HStack(spacing:14) {
+                                Text(asset.day).foregroundStyle(Color.muted).monospacedDigit()
+                                Text(row.name).truncationMode(.middle).textSelection(.enabled)
+                                    .frame(maxWidth:.infinity,alignment:.leading).help(row.name)
+                                Text(row.status).foregroundStyle(gap == .missing ? Color.warn : Color.muted)
+                            }.lineLimit(1).font(.callout).frame(height:30).padding(.trailing,12)
+                        }
+                    }
+                }.id(gap).frame(height:CGFloat(min(items.count,5))*30)
+            }.padding(.vertical,12).padding(.leading,43).padding(.trailing,18)
+                .background(Color.plane)
+        }
+    }
+
+    private var explanation:String {
+        switch gap {
+        case .missing: return "按上次校验列出缺少的文件。请手动补传，再点「重新校验」。"
+        case .unknown: return "现有记录无法确认这些素材是否完整。请用最新清单或原件重新校验。"
+        case .listed: return "清单中的文件名和大小相符，尚未校验文件内容。"
+        }
     }
 }

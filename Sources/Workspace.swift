@@ -11,6 +11,7 @@ struct AssetLibrary:Identifiable,Codable {
     var kind:LibraryKind
     var sources = [Source]()
     var favorites = Set<String>()
+    var unstarredApplePhotos:Set<String>?
     var deleted = [String: Date]()
     var groups = StorageGroup.defaults
     var originInfo = [String:OriginInfo]()
@@ -22,6 +23,10 @@ struct AssetLibrary:Identifiable,Codable {
     // A manual edit without a project member means "annual only".
     var projectEdits:[String:Date]?
     var yearOverrides:[String:Int]?
+    var imageCategories:[String:ImageCategory]?
+    var removedSamples:Set<String>?
+    // One text receipt per primary content ID, including after re-import.
+    var purgeHistory:[String:PurgeRecord]?
     var hotStorage:HotSettings?
 
     init(_ name:String,kind:LibraryKind,sources:[Source] = []) {
@@ -29,10 +34,19 @@ struct AssetLibrary:Identifiable,Codable {
         self.kind = kind
         self.sources = sources
         if kind == .files {
-            groups = [StorageGroup(id:.local,name:"本地目录",scope:.all,requireXMP:false,medium:.mac),
-                      StorageGroup(id:.nas,name:"NAS 归档",tier:.cold,scope:.all,requireXMP:false,medium:.network),
-                      StorageGroup(id:.cloud,name:"云端备份",tier:.disaster,scope:.optional,requireXMP:false,medium:.cloud)]
+            groups = [StorageGroup(id:.local,name:"本地目录",scope:.all,requireXMP:false,medium:.mac)]
         }
+        let used = Set(sources.map(\.groupID))
+        groups += StorageGroup.legacyBackups(for:kind).filter { used.contains($0.id) }
+    }
+
+    mutating func removeUnusedBackupDefaults() {
+        // Preserve edited rules, disconnected sources, pending bindings and undo.
+        var used = Set(sources.map(\.groupID))
+        if let undo = lastWithdrawal { used.insert(undo.source.groupID) }
+        let legacy = StorageGroup.legacyBackups(for:kind)
+        let kept = groups.filter { used.contains($0.id) || !legacy.contains($0) }
+        if !kept.isEmpty { groups = kept }
     }
 }
 

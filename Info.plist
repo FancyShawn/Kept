@@ -6,8 +6,8 @@
  <key>CFBundleName</key><string>Kept</string>
  <key>CFBundleDisplayName</key><string>在册</string>
  <key>CFBundleIdentifier</key><string>local.shawn.kept</string>
- <key>CFBundleVersion</key><string>27</string>
- <key>CFBundleShortVersionString</key><string>0.9.11</string>
+ <key>CFBundleVersion</key><string>39</string>
+ <key>CFBundleShortVersionString</key><string>0.9.23</string>
  <key>UTExportedTypeDeclarations</key>
  <array><dict>
   <key>UTTypeIdentifier</key><string>local.shawn.kept.project-selection</string>
@@ -39,6 +39,7 @@
  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
  <key>CFBundleIconFile</key><string>AppIcon</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
+ <key>NSPhotoLibraryUsageDescription</key><string>读取你选择的 Apple 照片图库，同步照片、视频、收藏和相册并缓存预览。不会修改原图库。</string>
  <key>NSHighResolutionCapable</key><true/>
  <key>NSHumanReadableCopyright</key><string>在册 · Kept　示例图片来自 Unsplash</string>
 </dict>

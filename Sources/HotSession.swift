@@ -41,6 +41,7 @@ struct HotDistribution {
     let incoming:[String:[ImportRow]]
     let moves:[String:[ImportRow]]
     let unplaced:[ImportRow]
+    let destinations:[UUID:String]
     var moveCount:Int { moves.values.reduce(0){ $0 + $1.count } }
     var moveBytes:Int64 { moves.values.reduce(0){ $0 + Self.bytes($1) } }
     static func bytes(_ rows:[ImportRow]) -> Int64 { rows.reduce(0){ $0 + $1.bytes } }
@@ -158,9 +159,10 @@ struct HotSession {
         for i in options[0].rows.indices {
             let variants = options.map { $0.rows[i] }
             let anchor = variants.first { $0.anchor != nil && $0.allowed }
-            let blocked = variants.first { $0.kind == .removed || $0.kind == .duplicate }
+            let blocked = variants.first { $0.kind == .removed } ?? variants.first { $0.kind == .duplicate }
             let particular = variants.first { $0.anchor != nil && !$0.allowed }
-            let sample = blocked ?? anchor ?? particular ?? variants.first(where:\.allowed) ?? variants[0]
+            let restore = variants.first { $0.kind == .restore }
+            let sample = blocked ?? restore ?? anchor ?? particular ?? variants.first(where:\.allowed) ?? variants[0]
             rows.append(sample)
             guard sample.allowed else { continue }
             for (target,var row) in zip(targets,variants) where row.allowed && row.kind == sample.kind {
@@ -196,7 +198,7 @@ struct HotSession {
             result = HotAllocator.optimize(macID:settings.macID,volumes:volumes,residents:eligible,recentSince:recentSince)
         } else {
             let years = catalog.current.yearOverrides ?? [:]
-            let incoming = chosen.map { row -> HotAllocator.Item in
+            let incoming = chosen.filter { $0.kind != .restore }.map { row -> HotAllocator.Item in
                 let day = years[row.incoming.id].map(String.init) ?? row.incoming.day
                 return .init(id:row.id,day:day,bytes:row.bytes,allowed:targets.compactMap { choices[row.id]?[$0.id] == nil ? nil : $0.id })
             }
@@ -204,8 +206,14 @@ struct HotSession {
                                            residents:eligible,recentSince:recentSince,balance:balance)
         }
         var additions = [String:[ImportRow]](), moves = [String:[ImportRow]](), unplaced = [ImportRow]()
+        var destinations = result.incoming
         for row in chosen {
-            if let id = result.incoming[row.id], let entry = choices[row.id]?[id] {
+            // A restored asset already has a verified physical location. It
+            // consumes no disk space and must never move to another target.
+            if row.kind == .restore, let target = choices[row.id], target.count == 1, let pair = target.first {
+                additions[pair.key,default:[]].append(pair.value)
+                destinations[row.id] = pair.key
+            } else if let id = result.incoming[row.id], let entry = choices[row.id]?[id] {
                 additions[id,default:[]].append(entry)
             } else { unplaced.append(row) }
         }
@@ -216,7 +224,7 @@ struct HotSession {
                 }
             }
         }
-        return HotDistribution(incoming:additions,moves:moves,unplaced:unplaced)
+        return HotDistribution(incoming:additions,moves:moves,unplaced:unplaced,destinations:destinations)
     }
 }
 

@@ -5,6 +5,7 @@ struct HotSettingsView:View {
     @ObservedObject var m:Model
     var onboarding = false
     var onSave:(() -> Void)?
+    var onEdit:((Bool)->Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var registered = [Source]()
     @State private var removed = Set<String>()
@@ -39,8 +40,76 @@ struct HotSettingsView:View {
         return available.filter { disk in disk.uuid.map { !used.contains($0) } ?? false }
     }
     private var disconnected:Bool { adding.contains { !available.contains($0) } }
+    private var changed:Bool {
+        guard let settings = m.cat.hotSettings else { return false }
+        return !adding.isEmpty || !removed.isEmpty || months != settings.recentMonths ||
+            reserve != settings.reserveBytes || years != (m.cat.hotGroup?.years ?? 3)
+    }
 
     var body:some View {
+        Group {
+            if onEdit != nil {
+                settingsContent.onChange(of:changed) { _, dirty in onEdit?(dirty) }
+            } else {
+                dialog
+            }
+        }
+        .onAppear { load() }
+        .onChange(of:m.disks) { _,_ in refreshVolumes() }
+    }
+
+    private var settingsContent:some View {
+        VStack(alignment:.leading,spacing:20) {
+            HStack(spacing:12) {
+                Text("热存储").font(.system(size:24,weight:.bold))
+                Spacer()
+                if changed {
+                    Button("撤销更改") { load() }.foregroundStyle(Color.muted)
+                }
+                Button("保存更改") { save() }
+                    .buttonStyle(ActionStyle(primary:changed && !disconnected))
+                    .keyboardShortcut("s")
+                    .disabled(!changed || disconnected || m.busy || m.importWorking)
+                    .opacity(changed && !disconnected ? 1 : 0.5)
+            }
+            validation
+            deviceList
+            VStack(alignment:.leading,spacing:10) {
+                Text("存放规则").font(.headline)
+                VStack(spacing:0) {
+                    HStack {
+                        Text("Mac 优先存放")
+                        Spacer()
+                        monthPicker.frame(width:202)
+                    }.frame(minHeight:52)
+                    Divider()
+                    HStack {
+                        Text("Mac 预留空间")
+                        Spacer()
+                        reservePicker.buttonStyle(.bordered).frame(width:156)
+                    }.frame(minHeight:52)
+                    Divider()
+                    HStack {
+                        Text("热存储保留范围")
+                        Spacer()
+                        yearPicker.buttonStyle(.bordered).frame(width:156)
+                    }.frame(minHeight:52)
+                }.padding(.horizontal,18).background(Color.shelf,in:RoundedRectangle(cornerRadius:12))
+                Text("保留范围用于核对副本，在册不会自动删除原件。").font(.callout).foregroundStyle(Color.muted)
+            }
+        }
+    }
+
+    @ViewBuilder private var validation:some View {
+        if disconnected {
+            Text("待添加的硬盘已断开或名称有变，请重新接入，或先移除后再保存。")
+                .font(.callout).foregroundStyle(Color.warn)
+        } else if !error.isEmpty {
+            Text(error).font(.callout).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
+    private var dialog:some View {
         VStack(alignment:.leading,spacing:15) {
             header
             ScrollView {
@@ -53,20 +122,13 @@ struct HotSettingsView:View {
                     preferences
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }
-            if disconnected {
-                Text("待添加的硬盘已断开或名称有变，请重新接入，或先移除后再保存。")
-                    .font(.callout).foregroundStyle(Color.warn)
-            } else if !error.isEmpty {
-                Text(error).font(.callout).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
-            }
+            validation
             Divider()
             footer
         }.frame(width:608,height:min(532,(NSScreen.main?.visibleFrame.height ?? 800)-148))
             .padding(26).background(Color.shelf,in:RoundedRectangle(cornerRadius:onboarding ? 20 : 0))
             .overlay { if onboarding { RoundedRectangle(cornerRadius:20).strokeBorder(Color.edge) } }
-            .buttonStyle(.plain).tint(.accentInk).preferredColorScheme(.dark)
-            .onAppear { load() }
-            .onChange(of:m.disks) { _,_ in refreshVolumes() }
+            .buttonStyle(.plain).tint(.accentInk)
     }
 
     private var header:some View {
@@ -103,7 +165,7 @@ struct HotSettingsView:View {
                     if let macSpace {
                         GeometryReader { proxy in
                             let used = min(1,max(0,1-Double(macSpace.free)/Double(macSpace.total)))
-                            Capsule().fill(Color.white.opacity(0.10)).overlay(alignment:.leading) {
+                            Capsule().fill(Color.track).overlay(alignment:.leading) {
                                 Capsule().fill(Color.accentInk.opacity(0.84)).frame(width:proxy.size.width*used)
                             }
                         }.frame(height:5)
@@ -131,8 +193,10 @@ struct HotSettingsView:View {
                         .foregroundStyle(Color.muted).font(.callout).padding(.bottom,14)
                 }
             }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-            Text("保存后，在册会在所选硬盘的根目录创建或识别「\(ManagedLocation.packageName)」。")
-                .font(.callout).foregroundStyle(Color.muted)
+            if !adding.isEmpty || onEdit == nil {
+                Text("保存后，在册会在所选硬盘的根目录创建或识别「\(ManagedLocation.packageName)」。")
+                    .font(.callout).foregroundStyle(Color.muted)
+            }
             if !removed.isEmpty {
                 Text("移除后不再向该盘分配新素材，已有原件仍保留在盘上。")
                     .foregroundStyle(Color.warn).font(.callout)
@@ -185,31 +249,40 @@ struct HotSettingsView:View {
         }
     }
 
+    private var monthPicker:some View {
+        Picker("Mac 优先存放",selection:$months) {
+            Text("最近半年").tag(6)
+            Text("最近一年").tag(12)
+        }.labelsHidden().pickerStyle(.segmented)
+    }
+    private var reservePicker:some View {
+        Picker("Mac 预留空间",selection:$reserve) {
+            ForEach(reserveChoices,id:\.self) { n in
+                Text(n == 0 ? "不额外预留" : sizeText(n)).tag(n)
+            }
+        }.labelsHidden()
+    }
+    private var yearPicker:some View {
+        Picker("热存储保留范围",selection:$years) {
+            ForEach(Array(Set([1,2,3,5,10,years])).sorted(),id:\.self) { n in
+                Text("近 \(n) 个自然年").tag(n)
+            }
+        }.labelsHidden()
+    }
     private var preferences:some View {
         VStack(alignment:.leading,spacing:9) {
             HStack(spacing:18) {
                 VStack(alignment:.leading,spacing:7) {
                     Text("Mac 优先存放")
-                    Picker("Mac 优先存放",selection:$months) {
-                        Text("最近半年").tag(6)
-                        Text("最近一年").tag(12)
-                    }.labelsHidden().pickerStyle(.segmented)
+                    monthPicker
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 VStack(alignment:.leading,spacing:7) {
                     Text("Mac 预留空间")
-                    Picker("Mac 预留空间",selection:$reserve) {
-                        ForEach(reserveChoices,id:\.self) { n in
-                            Text(n == 0 ? "不额外预留" : sizeText(n)).tag(n)
-                        }
-                    }.labelsHidden()
+                    reservePicker
                 }.frame(width:138,alignment:.leading)
                 VStack(alignment:.leading,spacing:7) {
                     Text("热存储保留范围")
-                    Picker("热存储保留范围",selection:$years) {
-                        ForEach(Array(Set([1,2,3,5,10,years])).sorted(),id:\.self) { n in
-                            Text("近 \(n) 个自然年").tag(n)
-                        }
-                    }.labelsHidden()
+                    yearPicker
                 }.frame(width:146,alignment:.leading)
             }.padding(16).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
             Text("保留范围用于检查副本，不会自动删除原件。").font(.callout).foregroundStyle(Color.muted)
@@ -220,7 +293,6 @@ struct HotSettingsView:View {
         HStack(spacing:16) {
             if onboarding {
                 Button("体验演示库") { m.perform { try m.openLibrary(true) } }
-                Button("从快照恢复…") { m.restore() }
             } else {
                 Button("取消") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
             }
@@ -236,6 +308,9 @@ struct HotSettingsView:View {
         Array(Set([0,5,10,20,30,50,80,100,200,500].map { Int64($0)*1_000_000_000 }+[reserve])).sorted()
     }
     private func load() {
+        removed.removeAll()
+        adding.removeAll()
+        error = ""
         years = m.cat.hotGroup?.years ?? 3
         if let settings = m.cat.hotSettings ?? m.cat.current.hotStorage {
             registered = settings.diskIDs.compactMap { id in
@@ -261,7 +336,9 @@ struct HotSettingsView:View {
         do {
             try m.saveManagedStorage(keeping:registered.filter { !removed.contains($0.id) },adding:adding,
                                      recentMonths:months,reserveBytes:reserve,years:years)
-            if onboarding { m.go(.all) } else { dismiss() }
+            if onEdit != nil { load() }
+            else if onboarding { m.go(.all) }
+            else { dismiss() }
             onSave?()
             m.note("热存储已更新")
         } catch { self.error = error.localizedDescription }

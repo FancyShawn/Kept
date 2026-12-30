@@ -55,7 +55,7 @@ extension Catalog {
     }
 
     func acceptsImport(_ source:Source) -> Bool {
-        guard let group = importGroups.first(where:{ $0.id == source.groupID }) else { return false }
+        guard !source.isApplePhotos, let group = importGroups.first(where:{ $0.id == source.groupID }) else { return false }
         let type = source.medium ?? group.medium
         return type == .mac || type == .disk
     }
@@ -186,15 +186,34 @@ struct ImportSession {
             report.warning = error.localizedDescription
             return report
         }
+        let hidden = plan.destination.withdrawnFiles
         for (n,row) in rows.enumerated() {
             if Task.isCancelled { report.cancelled = true; break }
             guard row.allowed, !row.incoming.files.isEmpty else {
                 report.errors[row.id] = "没有可安全写入的文件。"
                 continue
             }
-            progress("正在写入 \(n+1) / \(rows.count) · \(row.incoming.files[0].name)")
+            let action = row.kind == .restore ? "正在恢复" : "正在写入"
+            progress("\(action) \(n+1) / \(rows.count) · \(row.incoming.files[0].name)")
             do {
-                try install(row,report:&report,recheckMetadata:recheckMetadata)
+                if !row.restores.isEmpty {
+                    guard let anchor = row.anchor, !plan.destination.excludesFile(anchor.primary),
+                          row.restores.allSatisfy({ part in
+                              anchor.files.contains(part) && hidden.contains(ImportFile(part)) &&
+                              !plan.destination.excludesFile(part.file) && context.deleted[part.hash] == nil
+                          }) else { throw CatalogError("撤回记录已变化，请重新检查。") }
+                }
+                if row.kind == .restore {
+                    guard let anchor = row.anchor, !row.restores.isEmpty, row.writes.isEmpty else {
+                        throw CatalogError("无法确定要恢复的原件。")
+                    }
+                    let folder = try output.openCurrent()
+                    defer { close(folder) }
+                    for part in anchor.files { try verify(reader(part,root:folder),expected:part) }
+                    try Task.checkCancellation()
+                } else {
+                    try install(row,report:&report,recheckMetadata:recheckMetadata)
+                }
                 report.finished.insert(row.id)
             } catch is CancellationError {
                 report.cancelled = true
@@ -208,6 +227,9 @@ struct ImportSession {
 
     // Walk one directory descriptor at a time. Never follow a substituted symlink.
     func parent(_ path:String,root:Int32,create:Bool = false) throws -> (Int32,String) {
+        try Self.openParent(path,root:root,createOn:create ? output.device : nil)
+    }
+    static func openParent(_ path:String,root:Int32,createOn device:dev_t? = nil) throws -> (Int32,String) {
         let parts = path.components(separatedBy:"/")
         guard let name = parts.last, !DeviceMetadata.isReservedPath(path),
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }) else {
@@ -216,13 +238,13 @@ struct ImportSession {
         var fd = dup(root)
         guard fd >= 0 else { throw CatalogError("无法读取路径") }
         for part in parts.dropLast() {
-            if create && mkdirat(fd,part,0o755) != 0 && errno != EEXIST {
+            if device != nil && mkdirat(fd,part,0o755) != 0 && errno != EEXIST {
                 close(fd); throw CatalogError("无法创建目标文件夹 "+part)
             }
             let next = openat(fd,part,O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             close(fd)
             guard next >= 0 else { throw CatalogError("目录已变化或为符号链接 "+part) }
-            if create {
+            if let device {
                 // A case-insensitive volume may resolve "private" to an excluded
                 // "Private" directory. Never publish under a different spelling.
                 var buffer = [CChar](repeating:0,count:Int(MAXPATHLEN))
@@ -232,7 +254,7 @@ struct ImportSession {
                     throw CatalogError("目标目录名称或大小写与预览不同，请核对 "+part)
                 }
                 var attrs = stat()
-                guard fstat(next,&attrs) == 0, attrs.st_dev == output.device else {
+                guard fstat(next,&attrs) == 0, attrs.st_dev == device else {
                     close(next)
                     throw CatalogError("目标子目录跨越了其他磁盘，已停止写入。")
                 }
@@ -254,6 +276,9 @@ struct ImportSession {
         return FileHandle(fileDescriptor:fd,closeOnDealloc:true)
     }
     func verify(_ file:FileHandle, expected:Component, copyingTo:FileHandle? = nil) throws {
+        try Self.verifyContents(file,expected:expected,copyingTo:copyingTo)
+    }
+    static func verifyContents(_ file:FileHandle,expected:Component,copyingTo:FileHandle? = nil) throws {
         var hash = SHA256()
         while true {
             try Task.checkCancellation()

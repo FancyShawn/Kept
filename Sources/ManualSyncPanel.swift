@@ -7,8 +7,7 @@ struct ManualSyncPanel:View {
     @Environment(\.dismiss) private var dismiss
     @State private var plan:ManualPlan?
     @State private var demoSource:Source?
-    @State private var count = ""
-    @State private var bytes = ""
+    @State private var inventory:Source?
     @State private var message = ""
     private enum Filter:String,CaseIterable { case missing = "待补传", misplaced = "目录待整理", review = "待核实与冲突", all = "全部" }
     @State private var filter = Filter.all
@@ -32,7 +31,7 @@ struct ManualSyncPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:14) {
-                Text("手动同步").font(.title2.bold())
+                Text("年度校验").font(.title2.bold())
                 Text(source.name).foregroundStyle(Color.muted).lineLimit(1)
                 if m.demo { Text("演示 · 关闭后重置").font(.caption).foregroundStyle(Color.warn) }
                 Spacer()
@@ -47,8 +46,15 @@ struct ManualSyncPanel:View {
             }
             if let plan {
                 stats(plan)
-                actions(plan).disabled(work != nil)
-                if work != nil {
+                actions(plan).disabled(work != nil || m.busy)
+                if m.busy {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(m.progress).lineLimit(1)
+                        Spacer()
+                        Button("取消校验") { m.job?.cancel() }
+                    }
+                } else if work != nil {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text(progress).lineLimit(1)
@@ -58,8 +64,8 @@ struct ManualSyncPanel:View {
                 } else if !message.isEmpty {
                     Text(message).font(.callout).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
                 }
-                results(plan)
-                Text("只列图库已有素材。清单匹配无法证明内容一致。请用客户端传输，保留原件，完成后重新盘点。")
+                results(plan).disabled(m.busy)
+                Text("请用客户端手动补传，保留原件，完成后点「重新校验」。清单匹配无法证明内容一致。")
                     .font(.callout).foregroundStyle(Color.muted)
             } else {
                 ContentUnavailableView("尚无可按年核对的素材",systemImage:"calendar.badge.exclamationmark",
@@ -67,6 +73,10 @@ struct ManualSyncPanel:View {
                     .frame(height:210)
             }
         }.padding(22).frame(width:800).background(Color.shelf).tint(.accentInk)
+        .sheet(item:$inventory) { location in InventoryEditor(m:m,source:location) }
+        .onChange(of:m.cat.current.revision) { _,_ in
+            if let year = plan?.year { load(year) }
+        }
         .sheet(isPresented:$editingLayout) {
             if let plan {
                 UploadLayoutEditor(rule:m.cat.archiveRule(current),year:plan.year) { layout in
@@ -117,48 +127,34 @@ struct ManualSyncPanel:View {
             return "有项目的传到「项目 / 项目名」，其余传到「年度 / "+folder+"」。传完请重新盘点整个相册。"
         }
         if p.evidence != nil { return "按「资产库 / 年度 / 年份」补传。请先排除改名、漏扫和同名冲突。" }
-        if p.stale { return "计划已变化。请重新生成计划，再导入目标清单或重新盘点整个位置。" }
-        if p.step == 3 { return "请重新盘点目标位置或导入新清单。只能查看总数时可先记下文件数和精确字节数。" }
+        if p.stale { return "素材或目录已变化，请用最新的目标清单重新校验。" }
         return "请先盘点整个位置以检查错放文件。单独导入年份清单只能核对所选目录内的文件。"
     }
     @ViewBuilder private func actions(_ p:ManualPlan) -> some View {
         VStack(alignment:.leading,spacing:10) {
             Text(guidance(p)).fixedSize(horizontal:false,vertical:true).lineSpacing(3)
             HStack(spacing:10) {
-                if p.step == 1 {
-                    Button(p.run == nil ? "保存核对计划" : "重新生成计划") { update(.prepare) }
-                        .buttonStyle(ActionStyle(primary:true)).disabled(p.assets == 0 && p.removed.isEmpty)
+                if m.demo {
+                    Button("重新校验") {
+                        load(p.year)
+                        message = "仅使用演示数据核对，没有访问实际设备。"
+                    }.buttonStyle(ActionStyle(primary:true))
+                } else if p.needsWholePosition || !p.misplaced.isEmpty || p.relativeFolder == nil {
+                    Button("重新校验") { inventory = current }.buttonStyle(ActionStyle(primary:true))
                 } else {
-                    if p.step == 2 || (p.step == 4 && !p.aligned) {
-                        Button(p.step == 2 ? "已在客户端处理" : "已补传，重新核对") { update(.transfer) }
-                            .buttonStyle(ActionStyle(primary:true))
-                    }
-                    if p.needsWholePosition {
-                        Text("复核时请盘点整个相册").foregroundStyle(Color.muted)
-                    } else if m.demo {
-                        Button("模拟缺件") { simulate(p,missing:true) }.buttonStyle(ActionStyle())
-                        Button("模拟回读") { simulate(p,missing:false) }.buttonStyle(ActionStyle())
-                    } else {
-                        Button("导入目标清单…") { select(p,recovered:false) }.buttonStyle(ActionStyle())
-                        Button("校验回下载目录…") { select(p,recovered:true) }.buttonStyle(ActionStyle())
-                    }
+                    Menu("重新校验") {
+                        Button("导入年度清单…") { select(p,recovered:false) }
+                        Button("校验独立下载的年度目录…") { select(p,recovered:true) }
+                        Button("校验整个位置…") { inventory = current }
+                    }.fixedSize()
                 }
                 Spacer()
-                if !m.demo && !p.needsWholePosition && (p.step != 4 || p.aligned) {
-                    Button("另存清单工具…") { saveTool() }
-                        .help("在能看到目标目录的电脑上打开这个离线网页，选择年份目录并保存 JSON。")
-                }
-                Button("导出核对单…") { export(p) }.buttonStyle(ActionStyle())
-            }
-            if p.step == 3 && !p.needsWholePosition {
-                HStack {
-                    Text("目标端合计")
-                    TextField("文件数",text:$count).frame(width:95)
-                    TextField("字节数（可留空）",text:$bytes).frame(width:170)
-                    Button("记录总数") { saveTotals() }
-                    Spacer()
-                    Text("仅作人工记录").font(.callout).foregroundStyle(Color.muted)
-                }
+                Menu("导出") {
+                    Button("导出核对单…") { export(p) }
+                    if !m.demo && !p.needsWholePosition {
+                        Button("另存清单工具…") { saveTool() }
+                    }
+                }.fixedSize()
             }
         }
     }
@@ -240,33 +236,20 @@ struct ManualSyncPanel:View {
     }
     private func load(_ year:Int) {
         plan = ManualPlan(source:current,group:group,year:year,now:m.current,all:m.all,rule:m.cat.archiveRule(current))
-        let totals = plan?.run?.totals?.date == plan?.run?.observed ? plan?.run?.totals : nil
-        count = totals.map { String($0.count) } ?? ""
-        bytes = totals?.bytes.map(String.init) ?? ""
         if let plan {
             filter = !plan.uploads.isEmpty ? .missing : !plan.misplaced.isEmpty ? .misplaced : plan.issues > 0 ? .review : .all
         }
         message = ""
     }
-    private func update(_ action:ManualPlan.Action) {
-        guard let plan else { return }
+    private func record(_ list:Inventory,for plan:ManualPlan) {
         do {
             var value = current
             var runs = value.annualChecks ?? [:]
-            runs[plan.year] = try plan.updating(action)
+            runs[plan.year] = try plan.updating(.receipt(list))
             value.annualChecks = runs
             try save(value)
             load(plan.year)
         } catch { message = error.localizedDescription }
-    }
-    private func saveTotals() {
-        guard let n = Int(count), bytes.isEmpty || Int64(bytes) != nil else { message = "请填写整数，字节数未知可留空。"; return }
-        update(.totals(n,Int64(bytes)))
-    }
-    private func simulate(_ p:ManualPlan,missing:Bool) {
-        var entries = p.files.map { Inventory.Entry(path:$0.path,size:$0.size,sha256:$0.hash) }
-        if missing, !entries.isEmpty { entries.remove(at:entries.firstIndex(where:{ $0.path.uppercased().hasSuffix(".MOV") }) ?? 0) }
-        update(.receipt(Inventory(date:Date(),origin:"模拟回读",files:entries)))
     }
     private func select(_ p:ManualPlan,recovered:Bool) {
         let picker = NSOpenPanel()
@@ -280,10 +263,11 @@ struct ManualSyncPanel:View {
         guard m.confirm("复核 "+p.target+" · "+p.directory+"（"+String(p.year)+" 年）？",
           "请确认「"+url.lastPathComponent+"」来自该目标的完整年份目录，且是本次操作后重新取得的。在册无法自动确认来源。旧清单或本地原件会造成误判。","确认来源并读取") else { return }
         let catalog = m.cat
+        let after = [p.run?.observed,current.lastCheck].compactMap { $0 }.max()
         progress = "正在复核…"
         message = ""
         let task = Task.detached(priority:.utility) {
-            if !recovered { return try ManualEvidence.json(url,year:p.year,after:p.run?.transferred) }
+            if !recovered { return try ManualEvidence.json(url,year:p.year,after:after) }
             return try ManualEvidence.recovered(url,library:catalog) { text in
                 Task { @MainActor in if work != nil { progress = text } }
             }
@@ -293,7 +277,12 @@ struct ManualSyncPanel:View {
             do {
                 let list = try await withTaskCancellationHandler(operation:{ try await task.value },onCancel:{ task.cancel() })
                 try Task.checkCancellation()
-                update(.receipt(list))
+                guard catalog.current.id == m.cat.current.id, catalog.current.revision == m.cat.current.revision,
+                      plan?.fingerprint == p.fingerprint else {
+                    message = "核对范围已变化，请重新校验。"
+                    return
+                }
+                record(list,for:p)
             } catch { message = Task.isCancelled ? "已取消，保留上次记录。" : error.localizedDescription }
         }
     }

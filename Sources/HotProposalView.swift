@@ -2,18 +2,20 @@ import SwiftUI
 
 struct HotProposalView:View {
     let proposal:HotProposal
-    let proceed:(Bool)->Void
+    let balance:Bool
+    let onOptimize:(()->Void)?
+
+    init(proposal:HotProposal,balance:Bool,onOptimize:(()->Void)? = nil) {
+        self.proposal = proposal
+        self.balance = balance
+        self.onOptimize = onOptimize
+    }
     @Environment(\.dismiss) private var dismiss
-    @State private var balance = true
     @State private var showingFiles = false
     private var allocation:HotDistribution { proposal.plan(balance) }
     private var session:HotSession { proposal.session }
     private var optimizing:Bool { session.optimizing }
-    private var title:String { optimizing ? "优化存储空间" : "本次导入方案" }
-    private var button:String {
-        if optimizing { return "确认迁移" }
-        return allocation.moveCount > 0 ? "确认迁移并导入" : "确认导入"
-    }
+    private var title:String { optimizing ? "优化存储空间" : "存储分配明细" }
     private var summary:String {
         if optimizing {
             let reserve = session.settings.reserveBytes
@@ -33,17 +35,11 @@ struct HotProposalView:View {
                 Button(showingFiles ? "返回概览" : "文件明细") { showingFiles.toggle() }
                     .buttonStyle(ActionStyle())
             }
-            if proposal.direct != nil {
-                HStack(spacing:9) {
-                    option(true,"智能均衡","腾出 Mac 空间，优先存近期原件")
-                    option(false,"仅导入新素材","不移动旧文件，仅使用现有空间")
-                }
-            }
             ScrollView {
                 if showingFiles { files } else { overview }
             }.frame(maxWidth:.infinity,alignment:.leading)
             if !allocation.unplaced.isEmpty {
-                Text("有 \(allocation.unplaced.count) 项（"+sizeText(HotDistribution.bytes(allocation.unplaced))+"）放不下。请接入硬盘、调整选择或预留空间后重试。本次不会写入。")
+                Text("有 \(allocation.unplaced.count) 项（"+sizeText(HotDistribution.bytes(allocation.unplaced))+"）放不下。请接入硬盘或调整选择。")
                     .foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
             } else if allocation.moveCount > 0 {
                 Label("先迁移 \(allocation.moveCount) 项（"+sizeText(allocation.moveBytes)+"）。逐项核验并登记副本后移除 Mac 原件，撤回导入不会移回这些原件。",systemImage:"arrow.right.arrow.left")
@@ -51,32 +47,20 @@ struct HotProposalView:View {
             }
             Divider()
             HStack {
-                Button("返回") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
-                Spacer()
-                if !optimizing || allocation.moveCount > 0 {
-                    Button(button) { proceed(balance) }.buttonStyle(ActionStyle(primary:true))
+                if optimizing, let onOptimize, allocation.moveCount > 0 {
+                    Button("返回") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("确认迁移",action:onOptimize).buttonStyle(ActionStyle(primary:true))
                         .disabled(!allocation.unplaced.isEmpty)
+                } else {
+                    Spacer()
+                    Button("关闭") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
                 }
             }
         }.padding(24).frame(width:660,height:min(566,(NSScreen.main?.visibleFrame.height ?? 800)-90))
-            .background(Color.shelf).tint(.accentInk).preferredColorScheme(.dark)
+            .background(Color.shelf).tint(.accentInk)
     }
 
-    private func option(_ active:Bool,_ title:String,_ subtitle:String) -> some View {
-        let selected = balance == active
-        return Button { balance = active } label:{
-            HStack(alignment:.top,spacing:9) {
-                Image(systemName:selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? Color.accentInk : Color.muted)
-                VStack(alignment:.leading,spacing:5) {
-                    Text(title).fontWeight(.semibold)
-                    Text(subtitle).foregroundStyle(Color.muted).font(.caption)
-                }
-            }.padding(13).frame(maxWidth:.infinity,alignment:.leading)
-                .background(selected ? Color.accentInk.opacity(0.08) : Color.surface,in:RoundedRectangle(cornerRadius:10))
-                .overlay(RoundedRectangle(cornerRadius:10).stroke(selected ? Color.accentInk.opacity(0.75) : Color.clear))
-        }.buttonStyle(.plain)
-    }
     private var overview:some View {
         VStack(alignment:.leading,spacing:12) {
             if optimizing && allocation.moveCount == 0 {
@@ -101,12 +85,6 @@ struct HotProposalView:View {
                 .font(.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
         }.padding(.trailing,6)
     }
-    private func movedYears(_ rows:[ImportRow]) -> String {
-        let years = session.catalog.current.yearOverrides ?? [:]
-        let values = Set(rows.compactMap { years[$0.incoming.id] ?? Int($0.incoming.day.prefix(4)) })
-        guard let first = values.min(), let last = values.max() else { return "" }
-        return (first == last ? String(first) : "\(first)–\(last)")+" 年 · "
-    }
     private func capacity(_ target:HotTarget) -> some View {
         let isMac = target.id == session.settings.macID
         let added = allocation.incoming[target.id] ?? []
@@ -120,16 +98,18 @@ struct HotProposalView:View {
             HStack {
                 Label(target.source.name,systemImage:isMac ? "internaldrive" : "externaldrive").fontWeight(.semibold)
                 Spacer()
-                Text("可用 "+sizeText(volume.free)+" → "+sizeText(after)).font(.caption).monospacedDigit()
+                Text("当前剩余 "+sizeText(volume.free)+" → 预计剩余 "+sizeText(after)).font(.caption).monospacedDigit()
             }
             GeometryReader { geo in
-                Capsule().fill(Color.surface).overlay(alignment:.leading) {
+                Capsule().fill(Color.track).overlay(alignment:.leading) {
                     Capsule().fill(Color.accentInk.opacity(0.8)).frame(width:geo.size.width*used)
                 }
             }.frame(height:5)
             HStack {
-                if delta != 0 { Text((isMac ? "迁出 " : movedYears(moves)+"从 Mac 迁入 ")+sizeText(abs(delta))).foregroundStyle(Color.warn) }
-                if !added.isEmpty { Text("本次写入 "+sizeText(imported)).foregroundStyle(Color.accentInk) }
+                if delta != 0 { Text((isMac ? "迁出 " : proposal.movedYears(moves)+"从 Mac 迁入 ")+sizeText(abs(delta))).foregroundStyle(Color.warn) }
+                let restored = added.filter { !$0.restores.isEmpty }.count
+                if restored > 0 { Text("恢复 \(restored) 项").foregroundStyle(Color.accentInk) }
+                if imported > 0 { Text("本次写入 "+sizeText(imported)).foregroundStyle(Color.accentInk) }
                 if added.isEmpty && delta == 0 { Text("本次不写入") }
                 Spacer()
                 Text("预留 "+sizeText(volume.reserve))
@@ -151,9 +131,12 @@ struct HotProposalView:View {
             Text(title+" · \(rows.count) 项").fontWeight(.semibold).foregroundStyle(move ? Color.warn : Color.accentInk)
             ForEach(rows) { row in
                 VStack(alignment:.leading,spacing:4) {
-                    Text(row.incoming.files[0].name+" · "+sizeText(row.bytes)).textSelection(.enabled)
+                    Text(row.incoming.files[0].name+" · "+(row.kind == .restore ? "无需复制" : sizeText(row.bytes))).textSelection(.enabled)
+                    ForEach(row.restores,id:\.file) { part in
+                        Text("恢复 "+part.file).foregroundStyle(Color.accentInk).textSelection(.enabled)
+                    }
                     ForEach(row.writes,id:\.relative) { part in
-                        Text("→ "+part.output.name).foregroundStyle(Color.muted).textSelection(.enabled)
+                        Text("→ "+part.relative).foregroundStyle(Color.muted).textSelection(.enabled)
                     }
                 }.font(.callout).padding(.bottom,4)
             }
@@ -171,7 +154,7 @@ struct HotOptimizationView:View {
     var body:some View {
         Group {
             if let proposal, task == nil {
-                HotProposalView(proposal:proposal) { _ in run(proposal) }
+                HotProposalView(proposal:proposal,balance:true) { run(proposal) }
             } else {
                 VStack(alignment:.leading,spacing:16) {
                     Text("优化存储空间").font(.title2.bold())

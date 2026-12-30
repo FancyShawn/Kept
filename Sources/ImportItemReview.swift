@@ -1,29 +1,18 @@
 import SwiftUI
 
-// Freeze the group while the user edits it. Changing a checkbox must not
-// cause the very row under the pointer to disappear into the skipped group.
 struct ImportDetailRequest:Identifiable {
-    let id = UUID()
-    let group:ImportGroup
-    let rows:[ImportRow]
-    let first:UUID
-    let editable:Bool
-
-    init(_ group:ImportGroup,focus:ImportRow,flowRows:[ImportRow],finished:Bool) {
-        self.group = group
-        first = focus.id
-        editable = !finished && group.editable
-        rows = editable ? flowRows.filter { ImportCategory($0) == group.category && $0.allowed } : group.rows
-    }
+    let section:ImportSection
+    let first:Int
+    var id:UUID { section.rows[first].id }
 }
 
+// Optional enlargement uses the very same selection as the grid.
 struct ImportItemReview:View {
     let request:ImportDetailRequest
     @ObservedObject var flow:ImportFlow
     let demo:Bool
     let cache:URL
-    @State private var picked:Set<UUID>
-    @State private var focus:UUID
+    @State private var index:Int
     @Environment(\.dismiss) private var dismiss
 
     init(request:ImportDetailRequest,flow:ImportFlow,demo:Bool,cache:URL) {
@@ -31,116 +20,74 @@ struct ImportItemReview:View {
         self.flow = flow
         self.demo = demo
         self.cache = cache
-        _focus = State(initialValue:request.first)
-        _picked = State(initialValue:flow.selected.intersection(request.rows.map(\.id)))
+        _index = State(initialValue:request.first)
     }
 
     var body:some View {
+        let rows = request.section.rows
+        let row = rows[index]
         VStack(alignment:.leading,spacing:16) {
-            HStack(spacing:12) {
-                Text(request.group.titleForDetail).font(.system(size:21,weight:.semibold))
-                Text(request.editable ? "已选 \(picked.count) / \(request.rows.count) 项" : "共 \(request.rows.count) 项")
-                    .foregroundStyle(Color.muted).monospacedDigit()
+            HStack(spacing:10) {
+                Text(row.incoming.files[0].name).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                if request.editable {
-                    if request.group.category != .manual {
-                        Button("全选") { picked = Set(request.rows.map(\.id)) }.foregroundStyle(Color.accentInk)
-                    }
-                    Button("取消全选") { picked = [] }.foregroundStyle(Color.muted)
+                if rows.count > 1 {
+                    Button { index -= 1 } label: { Image(systemName:"chevron.left").frame(width:24,height:24) }
+                        .disabled(index == 0).keyboardShortcut(.leftArrow,modifiers:[]).accessibilityLabel("上一项")
+                    Text("\(index+1) / \(rows.count)").monospacedDigit().foregroundStyle(Color.muted)
+                    Button { index += 1 } label: { Image(systemName:"chevron.right").frame(width:24,height:24) }
+                        .disabled(index+1 == rows.count).keyboardShortcut(.rightArrow,modifiers:[]).accessibilityLabel("下一项")
                 }
             }
-            HStack(alignment:.top,spacing:16) {
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        LazyVStack(spacing:4) {
-                            ForEach(request.rows) { row in
-                                entry(row).id(row.id)
-                            }
-                        }
-                    }.onAppear { scroll.scrollTo(request.first,anchor:.center) }
-                }.frame(maxWidth:.infinity)
-                if let current = request.rows.first(where:{ $0.id == focus }) {
-                    ScrollView { inspector(current) }.id(current.id).frame(width:320)
-                        .background(Color.shelf,in:RoundedRectangle(cornerRadius:12))
-                }
+            HStack(alignment:.top,spacing:20) {
+                ImportThumbnail(row:row,demo:demo,staged:flow.previewFolder,cache:cache,fit:true)
+                    .id(row.id).clipShape(RoundedRectangle(cornerRadius:10))
+                ScrollView { inspector(row) }.id(row.id).frame(width:236)
             }
-            Divider()
             HStack {
-                if request.editable {
-                    Text(request.group.category == .manual ? "请逐项核对，只勾选你确认无误的素材。" : "取消勾选只会跳过本次导入。")
-                        .foregroundStyle(Color.muted)
-                    Spacer()
-                    Button("取消") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
-                    Button("完成选择") {
-                        flow.selected = flow.selected.subtracting(request.rows.map(\.id)).union(picked)
-                        dismiss()
-                    }.buttonStyle(ActionStyle(primary:true)).keyboardShortcut(.defaultAction)
-                } else {
-                    Text(request.group.stage == .skipped ? "本次跳过，不改动任何文件。" : "本次导入明细").foregroundStyle(Color.muted)
-                    Spacer()
-                    Button("返回") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
+                if row.allowed && flow.report == nil {
+                    Toggle(row.previousDeletion != nil ? "重新导入此项" : (row.kind == .restore ? "恢复此项" : "导入此项"),isOn:Binding(get:{ flow.selected.contains(row.id) },
+                                                 set:{ _ in flow.toggle(row) })).toggleStyle(.checkbox)
                 }
+                Spacer()
+                Button("完成") { dismiss() }.buttonStyle(ActionStyle(primary:true)).keyboardShortcut(.cancelAction)
             }
         }.frame(width:806,height:min(512,(NSScreen.main?.visibleFrame.height ?? 800)-170))
-            .padding(22).background(Color.plane).buttonStyle(.plain).tint(.accentInk).preferredColorScheme(.dark)
+            .padding(22).background(Color.plane).buttonStyle(.plain).tint(.accentInk)
     }
 
-    private func thumbnail(_ row:ImportRow) -> some View {
-        ImportThumbnail(row:row,demo:demo,staged:flow.previewFolder,cache:cache)
-    }
-
-    private func entry(_ row:ImportRow) -> some View {
-        HStack(spacing:10) {
-            if request.editable {
-                Toggle("",isOn:Binding(get:{ picked.contains(row.id) },set:{ value in
-                    if value { picked.insert(row.id) } else { picked.remove(row.id) }
-                    focus = row.id
-                })).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(row.incoming.files[0].name)
-            }
-            Button { focus = row.id } label:{
-                HStack(spacing:12) {
-                    thumbnail(row).frame(width:69,height:48)
-                    VStack(alignment:.leading,spacing:6) {
-                        Text(row.incoming.files[0].name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                        Text(row.incoming.day+"   ·   "+row.incoming.files.map(\.ext).joined(separator:" + "))
-                            .font(.caption).foregroundStyle(Color.muted).lineLimit(1)
-                    }.frame(maxWidth:.infinity,alignment:.leading)
-                    if row.allowed { Text(sizeText(row.bytes)).font(.callout).foregroundStyle(Color.muted) }
-                }.contentShape(Rectangle())
-            }
-        }.padding(9).background(focus == row.id ? Color.accentInk.opacity(0.11) : Color.clear,in:RoundedRectangle(cornerRadius:9))
-    }
-
-    private func reason(_ row:ImportRow) -> String {
-        if request.group.videoConflict { return "照片相同，附带的实况视频不同。保留图库中的视频，跳过来源中的版本。" }
-        if row.kind == .fill && row.writes.allSatisfy({ $0.part.ext == "XMP" }) {
-            return "原片内容相同。只把缺少的说明文件放到已有原片旁，文件名与原片保持一致。"
-        }
-        if row.kind == .duplicate && row.anchor != nil { return "图库里已经有这份素材的全部文件。" }
-        return row.detail
-    }
-
-    private func inspector(_ row:ImportRow) -> some View {
-        let assigned = flow.allocated[row.id]
+    private func inspector(_ original:ImportRow) -> some View {
+        let preview = flow.report == nil ? flow.allocation : nil
+        let place = preview?.placement(original.id,balance:flow.balance)
+        let row = place?.row ?? original
+        let assigned = place?.target.source.name ?? flow.allocated[row.id]
         let issue = flow.report?.errors[row.id]
         return VStack(alignment:.leading,spacing:12) {
-            thumbnail(row).frame(height:148)
+            Text(row.previousDeletion != nil ? "曾彻底删除" : ImportCategory(row).title).font(.headline)
             if let issue { Text(issue).foregroundStyle(Color.warn) }
-            Text(reason(row)).fontWeight(.medium).foregroundStyle(row.allowed ? Color.primary : request.group.category.tint)
+            if preview != nil && flow.selected.contains(row.id) && place == nil {
+                Text("空间不足，暂未分配。").foregroundStyle(Color.warn)
+            }
+            Text(row.explanation).foregroundStyle(row.kind == .review ? Color.warn : Color.primary)
             if let date = row.incoming.dateEvidence, !date.isEmpty {
                 Text(date).font(.callout).foregroundStyle(Color.muted)
             }
+            let completed = flow.report?.finished.contains(row.id) == true
             if let anchor = row.anchor {
-                fileList("图库已有",anchor.files.map(\.name))
+                let visible = anchor.files.filter { !row.restores.contains($0) }
+                if !visible.isEmpty { fileList("图库已有",visible.map(\.name)) }
             }
-            if row.allowed {
-                let completed = flow.report?.finished.contains(row.id) == true
+            if !row.restores.isEmpty {
+                let title = flow.report != nil ? (completed ? "已恢复" : "原计划恢复") :
+                    (flow.selected.contains(row.id) ? "将恢复" : "勾选后恢复")
+                fileList(title+(assigned.map { " · "+$0 } ?? ""),row.restores.map(\.name),accent:true)
+            }
+            if row.allowed && !row.writes.isEmpty {
                 let title = flow.report != nil ? (completed ? "已写入" : "原计划写入") :
-                    (picked.contains(row.id) ? (row.anchor == nil ? "将添加" : "只补充以下文件") : "勾选后添加")
+                    (flow.selected.contains(row.id) ? (row.anchor == nil ? "将添加" : "只补充以下文件") : "勾选后添加")
                 fileList(title+(assigned.map { " · "+$0 } ?? ""),row.writes.map(\.output.name),accent:true)
             }
             fileList("来源文件",row.incoming.files.map(\.file))
-        }.padding(15).frame(maxWidth:.infinity,alignment:.leading)
+        }.padding(.trailing,8).frame(maxWidth:.infinity,alignment:.leading)
     }
 
     private func fileList(_ title:String,_ names:[String],accent:Bool = false) -> some View {

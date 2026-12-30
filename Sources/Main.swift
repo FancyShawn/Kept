@@ -3,7 +3,7 @@ import SwiftUI
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     var window:NSWindow!
     var model:Model!
     static func main() {
@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let app = NSApplication.shared
-        app.appearance = NSAppearance(named:.darkAqua)
+        KeptAppearance.saved(in:.standard).apply(to:app)
         let preview = CommandLine.arguments.contains("--sample-preview")
         do {
             let support = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
@@ -36,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let main = NSMenu()
         let menu = NSMenu()
         menu.addItem(withTitle:"关于在册 · Kept",action:#selector(showAbout),keyEquivalent:"").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle:"设置…",action:#selector(showSettings),keyEquivalent:",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle:"隐藏在册",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
         menu.addItem(withTitle:"退出在册",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
@@ -84,7 +86,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showAbout() {
         NSApplication.shared.orderFrontStandardAboutPanel(options:[.applicationName:"在册 · Kept"])
     }
+    private var canShowSettings:Bool {
+        guard let window, let model else { return false }
+        return window.attachedSheet == nil && model.panel == nil && model.settingsPage == nil && !model.importing &&
+            !model.importWorking && !model.busy
+    }
+    func validateMenuItem(_ menuItem:NSMenuItem) -> Bool {
+        menuItem.action != #selector(showSettings) || canShowSettings
+    }
+    @objc private func showSettings() {
+        guard canShowSettings else { return }
+        window.makeKeyAndOrderFront(nil)
+        model.settingsPage = model.hotSetupRequired ? .maintenance : model.settingsPages.first
+    }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
+        if model?.purging == true { model.note("正在处理回收站，请等待完成"); return false }
         if model?.writingMetadata == true { model.note("正在更新介质元数据"); return false }
         if model?.backingUp == true { model.note("正在备份管理快照，请等待完成"); return false }
         guard model?.importWorking == true else { return true }
@@ -92,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
+        if model?.purging == true { model.note("正在处理回收站，请等待完成"); return .terminateCancel }
         if model?.writingMetadata == true { model.note("正在更新介质元数据"); return .terminateCancel }
         if model?.backingUp == true { model.note("正在备份管理快照，请等待完成"); return .terminateCancel }
         guard model?.importWorking == true else { return .terminateNow }

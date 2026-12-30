@@ -163,7 +163,7 @@ struct PreviewSummary {
         guard !needed.isEmpty else { return result }
         var bySource = [String:Set<String>]()
         for item in assets where item.deleted == nil {
-            for place in item.locations where !place.source.path.isEmpty {
+            for place in item.locations where !place.source.isApplePhotos && !place.source.path.isEmpty {
                 if needed.contains(item.id+".jpg") { bySource[place.source.id,default:[]].insert(item.id+".jpg") }
                 if let hash = item.motionHash, needed.contains(hash+".mp4"), place.copy.files.contains(where:{ $0.hash == hash }) {
                     bySource[place.source.id,default:[]].insert(hash+".mp4")

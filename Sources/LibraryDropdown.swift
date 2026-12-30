@@ -28,6 +28,7 @@ struct LibraryDropdown:View {
         isPresented = false
         guard !m.busy, !m.importWorking else { return }
         if m.cat.isMainLibrary && index == m.cat.libraries.count {
+            m.panel = nil
             m.organizing = true
         } else if m.cat.libraries.indices.contains(index) {
             m.switchLibrary(m.cat.libraries[index].id)

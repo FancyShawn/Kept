@@ -35,7 +35,7 @@ extension Catalog {
 
     // This lookup is used on every view refresh. It must never touch a volume.
     func hotCandidate(_ source:Source,medium:Medium) -> Bool {
-        guard !source.path.isEmpty, !source.remote, source.inventory?.aliScope == nil,
+        guard !source.isApplePhotos, !source.path.isEmpty, !source.remote, source.inventory?.aliScope == nil,
               let group = group(source.groupID), importGroups.contains(where:{ $0.id == group.id }),
               group.scope != .phone, group.tier == .hot || group.tier == .other,
               !DeviceMetadata.isReservedPath(source.path) else { return false }
