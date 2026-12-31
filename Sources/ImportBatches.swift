@@ -37,9 +37,9 @@ extension Source {
 
     var catalogView:Source {
         let hidden = withdrawnFiles
-        guard !hidden.isEmpty || folderRules?.values.contains(.skip) == true else { return self }
+        guard !hidden.isEmpty || backupHidden?.isEmpty == false || folderRules?.values.contains(.skip) == true else { return self }
         func visible(_ copy:CopyInfo) -> CopyInfo? {
-            guard !excludesFile(copy.primary) else { return nil }
+            guard backupHidden?[copy.id] == nil, !excludesFile(copy.primary) else { return nil }
             var result = copy
             result.files.removeAll { excludesFile($0.file) || hidden.contains(ImportFile($0)) }
             guard let first = result.files.first, first.ext != "XMP" else { return nil }
@@ -69,7 +69,15 @@ extension Catalog {
             throw CatalogError("无法匹配实际写入的文件与目标目录。")
         }
         let id = plan.destination.id
-        if let destination {
+        if var destination = destination {
+            // The normalized folder no longer carries the source's full date.
+            let batch = (operationID ?? UUID()).uuidString
+            let incoming = plan.rows.filter { report.finished.contains($0.id) && $0.anchor == nil }.map { row in
+                var copy = row.incoming
+                copy.captureFolder = batch+"/"+(copy.primary as NSString).deletingLastPathComponent
+                return copy
+            }
+            destination.preserveCaptureContext(from:incoming)
             updateSource(destination)
         } else if !sources.contains(where:{$0.id == id}) {
             var stub = plan.destination
@@ -86,6 +94,24 @@ extension Catalog {
         if sources[i].batches == nil { sources[i].batches = [] }
         sources[i].batches?.append(batch)
         let finished = plan.rows.filter { report.finished.contains($0.id) }
+        // Restored items and sidecar fills keep the original's existing home.
+        if let project = plan.selectedProject, project.storesOriginals {
+            let written = Set(report.written)
+            let added = finished.filter { row in
+                row.anchor == nil && !row.writes.isEmpty && row.writes.allSatisfy {
+                    written.contains(ImportFile($0.output))
+                }
+            }
+            libraries[activeIndex].setArchive(project.id,for:Set(added.map { $0.incoming.id }))
+        }
+        if let backup = plan.projectBackup {
+            let matches = Set(finished.map { $0.anchor?.id ?? $0.incoming.id })
+            // A new project may have been created after preview. Do not
+            // overwrite its choices or discard a completed import on conflict.
+            if backup.payload.workspace == workspaceID || projects.isEmpty || current.projectOrigin != nil {
+                try recoverProjects(backup,matching:matches)
+            }
+        }
         libraries[activeIndex].recordReimports(finished)
         if plan.input.isApplePhotos {
             let index = activeIndex
@@ -214,7 +240,7 @@ extension Model {
         // Restoring a previously withdrawn directory must not undo the
         // user's newer choice about the whole operation.
         if var pending = next.current.lastWithdrawal {
-            update(&pending.source)
+            pending.updateSources(update)
             next.libraries[next.activeIndex].lastWithdrawal = pending
         }
         try commit(next)

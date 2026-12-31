@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct ImportButton:View {
     @ObservedObject var m:Model
+    @State private var history = false
     var body:some View {
         HStack(spacing:0) {
             Button { m.importing = true } label:{
@@ -12,19 +13,29 @@ struct ImportButton:View {
             Rectangle().fill(Color.onAccent.opacity(0.32)).frame(width:1,height:18)
             Menu {
                 Button { m.importing = true } label:{ Label("从文件夹导入",systemImage:"folder") }
+                Button {
+                    m.refreshDisks()
+                    m.assistantDisk = m.disks.first ?? MountedDisk(root:m.demo ? "旅行硬盘" : "硬盘接入助手",uuid:nil)
+                } label:{ Label("硬盘接入助手…",systemImage:"externaldrive") }
+                Button { m.chooseReference() } label:{ Label("原地建库…",systemImage:"folder.badge.plus") }
+                if !m.existingLocations.isEmpty || m.undoDirectory != nil {
+                    Button { m.proposed = nil; m.panel = .folder } label:{ Label("位置维护…",systemImage:"folder") }
+                }
                 Button { m.chooseApplePhotos() } label:{ Label("接入 Apple 照片",systemImage:"photo.on.rectangle.angled") }
-                    .disabled(m.demo)
                 Divider()
                 Button { m.showPhotoSync() } label:{ Label("同步 Apple 照片",systemImage:"arrow.triangle.2.circlepath") }
-                    .disabled(m.demo || m.cat.appleSources.isEmpty)
+                    .disabled(m.cat.appleSources.isEmpty)
+                Divider()
+                Button { history = true } label:{ Label("导入记录…",systemImage:"clock.arrow.circlepath") }
             } label:{
                 Image(systemName:"chevron.down")
                     .font(.system(size:11,weight:.semibold))
                     .frame(width:30,height:34).contentShape(Rectangle())
             }.menuStyle(.button).menuIndicator(.hidden)
-                .accessibilityLabel("更多导入操作").help(m.demo ? "接入 Apple 照片请切换到个人库" : "更多导入操作")
+                .accessibilityLabel("更多导入操作").help("更多导入操作")
         }.buttonStyle(.plain).font(.system(size:13,weight:.medium)).foregroundStyle(Color.onAccent)
-            .background(Color.accentInk,in:RoundedRectangle(cornerRadius:9)).fixedSize()
+            .background(Color.accentInk,in:RoundedRectangle(cornerRadius:KeptUI.controlRadius)).fixedSize()
+            .sheet(isPresented:$history) { ImportHistoryView(m:m) }
             .disabled(m.busy || m.importWorking).opacity(m.busy || m.importWorking ? 0.5 : 1)
     }
 }
@@ -48,8 +59,29 @@ extension ApplePackage {
 }
 
 extension Model {
+    func chooseReference(at directory:URL? = nil) {
+        var url:URL?
+        if !demo {
+            let picker = NSOpenPanel()
+            picker.title = "原地建库"
+            picker.message = "只读取所选目录，索引和预览保存在本机。"
+            picker.directoryURL = directory
+            picker.canChooseDirectories = true
+            picker.canChooseFiles = false
+            guard picker.runModal() == .OK else { return }
+            url = picker.url
+        }
+        perform { proposed = try referenceDraft(url); panel = .folder }
+    }
     func chooseApplePhotos() {
-        guard !busy, !importWorking, !demo, let group = cat.hotGroup else { return }
+        guard !busy, !importWorking, let group = cat.hotGroup else { return }
+        if demo {
+            perform {
+                if let existing = cat.appleSources.first { showPhotoSync(only:existing.id) }
+                else { appleRequest = AppleRequest(newSource:try cat.samplePhotos(year:current)) }
+            }
+            return
+        }
         let panel = ApplePackage.makeOpenPanel()
         panel.directoryURL = FileManager.default.urls(for:.picturesDirectory,in:.userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -65,7 +97,7 @@ extension Model {
         }
     }
     func showPhotoSync(only:String? = nil) {
-        guard !busy, !importWorking, !demo, !cat.appleSources.isEmpty else { return }
+        guard !busy, !importWorking, !cat.appleSources.isEmpty else { return }
         refreshDisks()
         appleRequest = AppleRequest(only:only)
     }
@@ -97,7 +129,7 @@ struct ApplePhotosPanel:View {
                                               set:{ selected = $0 ? online : [] }))
                     .toggleStyle(.checkbox).disabled(online.isEmpty || m.busy || finished)
             }
-            ScrollView {
+            KeptScrollView(gutter:.padded) {
                 VStack(spacing:0) {
                     ForEach(sources) { library in
                         if sources.first?.id != library.id { Divider() }
@@ -107,7 +139,7 @@ struct ApplePhotosPanel:View {
             }.frame(height:min(316,CGFloat(sources.count)*76))
                 .background(Color.surface,in:RoundedRectangle(cornerRadius:12))
             if finished {
-                ScrollView {
+                KeptScrollView {
                     Text(report.joined(separator:"\n")).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
                         .fixedSize(horizontal:false,vertical:true)
                 }.frame(maxHeight:110)
@@ -154,7 +186,7 @@ struct ApplePhotosPanel:View {
             Image(systemName:"photo.on.rectangle.angled").font(.system(size:19)).foregroundStyle(Color.accentInk)
             VStack(alignment:.leading,spacing:5) {
                 Text(source.name).font(.headline)
-                Text(adding ? location.path : "\(location.photoDeviceName) · \(source.copies.count) 项 · \(source.scanned.formatted(date:.numeric,time:.shortened))")
+                Text(adding ? (m.demo ? "演示图库 · 不读取系统照片" : location.path) : "\(location.photoDeviceName) · \(source.copies.count) 项 · \(source.scanned.formatted(date:.numeric,time:.shortened))")
                     .font(.callout).foregroundStyle(Color.muted)
             }.lineLimit(1).truncationMode(.middle).help(location.path)
             Spacer()
@@ -168,25 +200,36 @@ struct ApplePhotosPanel:View {
         let plan = sources.filter { chosen.contains($0.id) }
         let cache = m.store.cache
         let model = m
+        let context = m.cat
         m.progress = "正在读取图库…"
         m.job = Task { @MainActor in
             defer { m.progress = ""; m.job = nil; finished = true }
             for library in plan {
                 do {
                     try Task.checkCancellation()
-                    guard let source = library.mountedPhotos(MountedDisk.list()) else {
-                        throw CatalogError("硬盘已离线，已跳过。")
-                    }
-                    try m.validateDirectory(source)
-                    m.progress = "正在读取「\(source.name)」…"
-                    let excluded = m.cat.current.suppressedPreviews
-                    let operation = Task.detached(priority:.utility) {
-                        try await ApplePackage(source).scan(source,cache:cache,skipPreviews:excluded) { message in
-                            Task { @MainActor in if model.job != nil && model.appleRequest?.id == request.id { model.progress = message } }
+                    let excluded = context.current.suppressedPreviews
+                    let result:Source
+                    if context.demo {
+                        guard library.path.isEmpty else { throw CatalogError("演示库只能同步示例照片。") }
+                        var sample = library
+                        sample.scanned = Date()
+                        result = sample
+                    } else {
+                        guard let mounted = library.mountedPhotos(MountedDisk.list()) else {
+                            throw CatalogError("硬盘已离线，已跳过。")
                         }
+                        try m.validateDirectory(mounted)
+                        m.progress = "正在读取「\(mounted.name)」…"
+                        let operation = Task.detached(priority:.utility) {
+                            try await ApplePackage(mounted).scan(mounted,cache:cache,skipPreviews:excluded) { message in
+                                Task { @MainActor in if model.job != nil && model.appleRequest?.id == request.id { model.progress = message } }
+                            }
+                        }
+                        result = try await withTaskCancellationHandler(operation:{ try await operation.value },onCancel:{ operation.cancel() })
                     }
-                    let result = try await withTaskCancellationHandler(operation:{ try await operation.value },onCancel:{ operation.cancel() })
                     try Task.checkCancellation()
+                    guard context.demo == m.demo, context.workspaceID == m.cat.workspaceID,
+                          context.current.id == m.cat.current.id else { throw CancellationError() }
                     var next = m.cat
                     try next.mergeApplePhotos(result)
                     try m.commit(next)
@@ -194,8 +237,8 @@ struct ApplePhotosPanel:View {
                     let copies = result.copies.filter { !excluded.contains($0.id) }
                     let favorites = copies.filter { $0.applePhoto?.favorite == true }.count
                     let absent = copies.filter { $0.applePhoto?.local != true }.count
-                    let recent = m.appleTrash.filter { $0.sourceID == source.id }.count
-                    var summary = "「\(source.name)」已同步 \(copies.count) 项，收藏 \(favorites) 项"
+                    let recent = m.appleTrash.filter { $0.sourceID == result.id }.count
+                    var summary = "「\(result.name)」已同步 \(copies.count) 项，收藏 \(favorites) 项"
                     if recent > 0 { summary += "，最近删除 \(recent) 项" }
                     if absent > 0 { summary += "，\(absent) 项未找到完整本地原件" }
                     report.append(summary)
@@ -268,18 +311,13 @@ struct LocalLocationRow:View {
             }.buttonStyle(.plain).accessibilityLabel("查看"+title).help(source.path)
             ZStack {
                 if photos {
-                    Menu {
+                    ChoiceMenu(label:"管理"+source.name,value:"管理",tint:.accentInk) {
                         Button("同步") { m.showPhotoSync(only:source.id) }.disabled(!online)
                         Button("迁移到在册") { m.migrateApplePhotos(source) }
                             .disabled(!online || source.copies.isEmpty)
                         Divider()
                         Button("解除关联") { removing = true }
-                    } label:{
-                        HStack(spacing:4) {
-                            Text("管理")
-                            Image(systemName:"chevron.down").font(.caption2)
-                        }.foregroundStyle(Color.accentInk).frame(width:52,height:26).contentShape(Rectangle())
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    }.fixedSize()
                         .disabled(m.importWorking || m.busy)
                         .accessibilityLabel("管理"+source.name).help("同步、迁移或解除关联")
                 }

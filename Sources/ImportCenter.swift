@@ -4,6 +4,7 @@ struct ImportCenter:View {
     @ObservedObject var m:Model
     @StateObject var flow = ImportFlow()
     @State private var offeredPicker = false
+    @State private var showGuide = false
     @State private var history = false
     @State private var creating = false
     @State private var settings = false
@@ -23,7 +24,7 @@ struct ImportCenter:View {
             }
             return flow.busy && flow.plan != nil ? "正在迁移" : "迁移到在册"
         }
-        if batch?.withdrawn == true { return "已撤回本批导入" }
+        if batch?.withdrawn == true { return "本批导入已隐藏" }
         if let report = flow.report {
             if report.cancelled { return "导入已停止" }
             if !report.errors.isEmpty || !report.warning.isEmpty { return "请核对导入结果" }
@@ -36,9 +37,9 @@ struct ImportCenter:View {
     var body:some View {
         let summary = ImportSummary(rows:flow.busy ? [] : flow.rows,selected:flow.selected)
         VStack(alignment:.leading,spacing:0) {
-            header.padding(.top,21)
+            header.padding(.top,20)
             if flow.plan != nil {
-                route.padding(.top,12)
+                route.padding(.top,16)
                 if migrating && flow.report == nil {
                     Text("将所选原件复制到在册，保留收藏和拍摄日期。Apple 照片中的原件会保留。")
                         .font(.callout).foregroundStyle(Color.muted).padding(.top,6)
@@ -67,6 +68,10 @@ struct ImportCenter:View {
             }
         }.padding(.horizontal,26).background(Color.plane)
             .onAppear {
+                if m.guidanceEnabled && !migrating && !m.defaults.bool(forKey:m.tipKey("import")) {
+                    showGuide = true
+                    m.defaults.set(true,forKey:m.tipKey("import"))
+                }
                 if m.demo {
                     if flow.plan == nil { flow.sample(m) }
                 } else if m.importing && !offeredPicker && flow.from == nil {
@@ -108,24 +113,23 @@ struct ImportCenter:View {
 
     private var header:some View {
         HStack(spacing:13) {
-            Text(title).font(.system(size:23,weight:.semibold)).foregroundStyle(Color.primary)
+            Text(title).font(KeptUI.title).foregroundStyle(Color.ink)
+            if showGuide && flow.report == nil {
+                Text("自动跳过重复项。确认前可查看存放位置，来源文件会保留。")
+                    .font(KeptUI.caption).foregroundStyle(Color.muted).lineLimit(2)
+            }
             if m.demo {
                 Text("演示库").font(.system(size:12,weight:.medium)).foregroundStyle(Color.accentInk)
                     .padding(.vertical,4).padding(.horizontal,9).background(Color.accentInk.opacity(0.1),in:Capsule())
             }
             Spacer()
             Button { history = true } label: { Label("导入记录",systemImage:"clock.arrow.circlepath") }
+                .buttonStyle(ActionStyle())
             Menu {
-                if m.demo {
-                    Button("切换到个人库") {
-                        m.perform { try m.openLibrary(false); m.importing = !m.hotSetupRequired }
-                    }
-                } else {
-                    if flow.plan != nil && !migrating { Button("更换来源…") { flow.pickSource(m) } }
-                    Button("存储设置") { settings = true }
-                    if flow.pending != nil && flow.plan == nil {
-                        Button("清除未完成的任务") { flow.discardPending(m) }
-                    }
+                if flow.plan != nil && !migrating { Button("更换来源…") { flow.pickSource(m) } }
+                Button("存储设置") { settings = true }
+                if flow.pending != nil && flow.plan == nil {
+                    Button("清除未完成的任务") { flow.discardPending(m) }
                 }
                 if flow.plan != nil {
                     Divider()
@@ -135,56 +139,72 @@ struct ImportCenter:View {
                     Button("恢复推荐选择") { flow.restoreSelection() }
                     Button("取消全部选择") { flow.selected = [] }
                 }
-            } label: { Image(systemName:"ellipsis.circle").font(.system(size:17)) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多导入操作")
+            } label: { Image(systemName:"ellipsis") }
+                .menuStyle(.button).menuIndicator(.hidden).buttonStyle(IconActionStyle())
+                .accessibilityLabel("更多导入操作").help("更多导入操作")
             Divider().frame(height:15)
             Button { m.importing = false } label: {
-                Image(systemName:"xmark").font(.system(size:13,weight:.semibold)).frame(width:25,height:25)
-                    .background(Color.surface,in:Circle())
-            }.keyboardShortcut(.cancelAction).help("关闭导入").accessibilityLabel("关闭导入")
+                Image(systemName:"xmark")
+            }.buttonStyle(IconActionStyle()).keyboardShortcut(.cancelAction).help("关闭导入").accessibilityLabel("关闭导入")
         }.frame(height:34).foregroundStyle(Color.ink).disabled(flow.busy)
     }
 
     private var route:some View {
-        HStack(spacing:10) {
+        HStack(spacing:14) {
             if let from = flow.from {
-                Label(from.name,systemImage:migrating ? from.symbol : "folder").lineLimit(1).truncationMode(.middle)
-                    .help(m.demo ? from.name : from.path)
+                Image(systemName:migrating ? from.symbol : "folder").font(.title2).foregroundStyle(Color.muted)
+                VStack(alignment:.leading,spacing:4) {
+                    Text("来源 · 只读 · \(flow.rows.count) 项").font(KeptUI.caption).foregroundStyle(Color.muted)
+                    Text(from.name).lineLimit(1).truncationMode(.middle)
+                        .fontWeight(.semibold).help(from.path.isEmpty ? from.name : from.path)
+                }.frame(maxWidth:194,alignment:.leading)
             }
-            Text("共 \(flow.rows.count) 项").foregroundStyle(Color.muted)
-            Image(systemName:"arrow.right").foregroundStyle(Color.muted).padding(.horizontal,2)
-            Label(m.cat.current.name,systemImage:"photo.on.rectangle").lineLimit(1).truncationMode(.middle)
+            Image(systemName:"arrow.right").foregroundStyle(Color.muted).padding(.trailing,6)
+            Image(systemName:"photo.on.rectangle").font(.title2).foregroundStyle(Color.muted)
+            VStack(alignment:.leading,spacing:2) {
+                Text(m.cat.current.name).font(KeptUI.caption).foregroundStyle(Color.muted)
+                    .lineLimit(1).truncationMode(.middle).help(m.cat.current.name)
+                if flow.report == nil {
+                    projectMenu.disabled(flow.resuming).padding(.leading,-6)
+                } else {
+                    Text(flow.plan?.selectedProject?.name ?? "不加入相册")
+                        .lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                }
+            }.frame(maxWidth:184,alignment:.leading)
             if flow.report == nil {
-                Text("/").foregroundStyle(Color.muted)
-                projectMenu.disabled(flow.resuming)
-            } else if let project = flow.plan?.selectedProject {
-                Text("/ "+project.name).lineLimit(1).truncationMode(.middle)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("存入位置").font(KeptUI.caption).foregroundStyle(Color.muted)
+                    destination.disabled(flow.resuming).frame(height:26)
+                }
             }
             Spacer()
-            if flow.report == nil {
-                destination.disabled(flow.resuming)
+            if flow.report == nil, !flow.busy, let session = flow.allocation?.session,
+               let target = session.mac ?? session.targets.first {
+                let volume = target.volume
+                VStack(alignment:.trailing,spacing:4) {
+                    Text((target.id == session.settings.macID ? "本机" : "硬盘")+"预计还可存入")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted)
+                    Text(capacityText(volume.room)).monospacedDigit().fontWeight(.medium)
+                        .foregroundStyle(volume.room > 0 ? Color.ink : Color.warn)
+                }.fixedSize().help("当前可用 "+sizeText(volume.free)+"，预留 "+capacityText(volume.reserve))
             } else if flow.moved > 0 {
-                Text("已迁移 \(flow.moved) 项旧素材").foregroundStyle(Color.muted)
+                Text("已迁移 \(flow.moved) 项旧原件").foregroundStyle(Color.muted)
             }
-        }.font(.system(size:13)).foregroundStyle(Color.ink).frame(height:26).disabled(flow.busy)
+        }.font(KeptUI.body).foregroundStyle(Color.ink).padding(.horizontal,18).frame(height:72)
+            .background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius)).disabled(flow.busy)
     }
 
     private var projectMenu:some View {
         let name = flow.projects(m).first { $0.id == flow.projectID }?.name
-        return Menu {
-            Picker("归属",selection:$flow.projectID) {
-                Text("按拍摄年份").tag(nil as UUID?)
-                ForEach(flow.projects(m)) { item in Text(item.name).tag(Optional(item.id)) }
-            }.labelsHidden().pickerStyle(.inline)
+        return ChoiceMenu(label:"加入相册",value:name ?? "不加入相册",tint:.accentInk) {
+            MenuChoices("加入相册",selection:$flow.projectID) {
+                Text("不加入相册").tag(nil as UUID?)
+                ForEach(flow.projects(m)) { item in Label(item.name,systemImage:item.storesOriginals ? "folder" : "rectangle.stack").tag(Optional(item.id)) }
+            }
             Divider()
-            Button("新建项目…") { creating = true }
-        } label:{
-            HStack(spacing:4) {
-                Text(name ?? "按拍摄年份").lineLimit(1).truncationMode(.middle)
-                Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold))
-            }.foregroundStyle(Color.accentInk)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(maxWidth:184,alignment:.leading)
-            .help("选择项目后，本次实际写入的素材都将改归该项目。")
+            Button("新建相册…") { creating = true }
+        }.frame(maxWidth:184,alignment:.leading)
+            .help("带文件夹图标的相册会单独存放新原片。")
     }
 
     private var start:some View {
@@ -194,9 +214,6 @@ struct ImportCenter:View {
                 ProgressView().controlSize(.large)
                 Text("正在检查重复的照片和视频").font(.title3.bold())
                 Text("此时不会把原件写入图库。").foregroundStyle(Color.muted)
-            } else if m.demo {
-                Text("演示库没有可用的存储位置。")
-                Button("打开存储管理") { m.importing = false; m.managing = true }.buttonStyle(ActionStyle())
             } else if let saved = flow.pending, flow.from == nil {
                 Image(systemName:"arrow.clockwise.circle").font(.system(size:40)).foregroundStyle(Color.accentInk)
                 Text("上次导入尚未完成").font(.title2.bold())
@@ -225,7 +242,7 @@ struct ImportCenter:View {
                     if flow.from != nil {
                         Button(flow.needsAccessConfirmation ? "继续检查" : "重试") {
                             flow.analyze(m,allowRemote:flow.needsAccessConfirmation)
-                        }.buttonStyle(ActionStyle(primary:true)).disabled(m.cat.hotSettings == nil)
+                        }.buttonStyle(ActionStyle(primary:true)).disabled(m.cat.storagePreferences == nil)
                     }
                 }.padding(.vertical,4)
             }
@@ -234,62 +251,57 @@ struct ImportCenter:View {
     }
 
     @ViewBuilder private var destination:some View {
-        let members = m.cat.hotSettings?.memberIDs.compactMap { id in m.cat.sources.first { $0.id == id } } ?? []
-        if m.demo || members.count < 2 {
+        let members = m.cat.storagePreferences?.memberIDs.compactMap { id in m.cat.sources.first { $0.id == id } } ?? []
+        if members.count < 2 {
             let target = flow.to ?? members.first
             Label(target?.displayName ?? MacModel.current.rawValue,systemImage:target?.symbol ?? MacModel.current.symbol)
-                .lineLimit(1).foregroundStyle(Color.muted)
+                .lineLimit(1).truncationMode(.middle).fontWeight(.medium)
         } else {
-            Menu {
-                Button("自动分配") { if flow.to != nil { flow.chooseTarget(nil,model:m) } }
-                Divider()
-                Section("本次只写入") {
-                    ForEach(members) { source in
-                        Button(source.displayName) { if flow.to?.id != source.id { flow.chooseTarget(source,model:m) } }
+            ChoiceMenu(label:"导入位置",value:flow.to?.displayName ?? "自动分配",icon:flow.to?.symbol ?? "externaldrive") {
+                MenuChoices("导入位置",selection:Binding<String?>(get:{ flow.to?.id },set:{ id in
+                    if id != flow.to?.id { flow.chooseTarget(members.first { $0.id == id },model:m) }
+                })) {
+                    Text("自动分配").tag(nil as String?)
+                    Section("本次只写入") {
+                        ForEach(members) { source in Text(source.displayName).tag(Optional(source.id)) }
                     }
                 }
-            } label: {
-                Label(flow.to?.displayName ?? "自动分配",systemImage:flow.to?.symbol ?? "externaldrive").lineLimit(1).truncationMode(.middle)
-            }.menuStyle(.borderlessButton).fixedSize()
+            }.frame(maxWidth:200,alignment:.leading).padding(.leading,-6)
                 .help("指定硬盘时不迁移旧素材。更改后自动重新检查。")
         }
     }
 
     private var overview:some View {
-        // Use the full sheet for small batches and denser rows for longer rolls.
-        let roomy = flow.sections.count == 1 && flow.rows.count <= 12
-        let minimum:CGFloat = roomy ? 200 : (flow.rows.count <= 15 ? 168 : 135)
-        let columns = [GridItem(.adaptive(minimum:minimum),spacing:8)]
+        let columns = [GridItem(.adaptive(minimum:200),spacing:14)]
         let staged = flow.previewFolder
         let editing = flow.report == nil
         let allocation = editing ? flow.allocation : nil
         let withdrawn = batch?.withdrawn == true
-        return ScrollView {
-            LazyVStack(alignment:.leading,spacing:14) {
+        return KeptScrollView {
+            LazyVStack(alignment:.leading,spacing:20) {
                 if let result = flow.report, !result.warning.isEmpty {
                     Text(result.warning).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
                 }
                 if let project = flow.plan?.selectedProject, editing {
-                    Text("本次写入的素材将改归「"+project.name+"」，包括补全文件的已有素材。")
+                    Text(project.storesOriginals ? "新原片存入「项目/"+project.name+"」，补齐和恢复的素材留在原处。" : "加入「"+project.name+"」，不改变原片存放方式。")
                         .foregroundStyle(Color.warn).lineLimit(2)
                 }
-                ForEach(flow.sections) { section in
-                    if section.id == .duplicates || section.id == .deleted {
-                        ImportSkippedRow(section:section,demo:m.demo,staged:staged,cache:m.store.cache) { detail = $0 }
-                    } else {
-                        grid(section,columns:columns,roomy:roomy,editing:editing,withdrawn:withdrawn,allocation:allocation)
-                    }
+                ForEach(flow.sections.filter { !$0.isSkipped }) { section in
+                    grid(section,columns:columns,editing:editing,withdrawn:withdrawn,allocation:allocation)
                 }
-            }.padding(.vertical,16).padding(.trailing,2)
+                ForEach(flow.sections.filter(\.isSkipped)) { section in
+                    ImportSkippedRow(section:section,demo:m.demo,staged:staged,cache:m.store.cache) { detail = $0 }
+                }
+            }.padding(.vertical,20)
         }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
     }
 
-    private func grid(_ section:ImportSection,columns:[GridItem],roomy:Bool,editing:Bool,
+    private func grid(_ section:ImportSection,columns:[GridItem],editing:Bool,
                       withdrawn:Bool,allocation:HotProposal?) -> some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:8) {
-                Text(withdrawn && section.id == .completed ? "已撤回" : (migrating && section.id == .suggested ? "可迁移" : section.heading))
-                    .font(.system(size:15,weight:.semibold))
+                Text(withdrawn && section.id == .completed ? "已隐藏" : (migrating && section.id == .suggested ? "可迁移" : section.heading))
+                    .font(KeptUI.section)
                 Text("\(section.rows.count) 项").monospacedDigit().foregroundStyle(Color.muted)
                 Spacer()
                 if editing && section.id == .suggested {
@@ -298,37 +310,20 @@ struct ImportCenter:View {
                         .foregroundStyle(Color.accentInk)
                 }
             }.frame(height:21)
-            LazyVGrid(columns:columns,spacing:8) {
+            LazyVGrid(columns:columns,spacing:18) {
                 ForEach(section.rows) { row in
-                    Color.clear.aspectRatio(roomy ? 1.7 : 1.35,contentMode:.fit)
-                        .overlay {
-                            let place = allocation?.placement(row.id,balance:flow.balance)
-                            ImportTile(row:row,selected:flow.selected.contains(row.id),
-                                       editing:editing,demo:m.demo,staged:flow.previewFolder,cache:m.store.cache,
-                                       destination:place?.target.source.displayName, diskIndex:place?.index,
-                                       toggle:{ flow.toggle(row) }) {
-                                if let i = section.rows.firstIndex(where:{ $0.id == row.id }) {
-                                    detail = ImportDetailRequest(section:section,first:i)
-                                }
-                            }
+                    let place = allocation?.placement(row.id,balance:flow.balance)
+                    ImportTile(row:row,selected:flow.selected.contains(row.id),
+                               editing:editing,demo:m.demo,staged:flow.previewFolder,cache:m.store.cache,
+                               destination:place?.target.source.displayName, diskIndex:place?.index,
+                               toggle:{ flow.toggle(row) }) {
+                        if let i = section.rows.firstIndex(where:{ $0.id == row.id }) {
+                            detail = ImportDetailRequest(section:section,first:i)
                         }
+                    }
                 }
             }
         }
-    }
-
-    private func demoCount(_ summary:ImportSummary) -> String {
-        let current = m.all.filter { $0.deleted == nil }.count
-        if let before = flow.demoBefore {
-            if batch?.withdrawn == true { return "演示库现有 \(current) 项" }
-            return before == current ? "演示库仍有 \(current) 项" : "演示库从 \(before) 项变为 \(current) 项"
-        }
-        guard let plan = flow.plan else { return "" }
-        var simulated = m.cat
-        simulated.updateSource(plan.simulatedResult(Set(summary.chosen.map(\.id))))
-        simulated.libraries[simulated.activeIndex].recordReimports(summary.chosen)
-        let after = simulated.assets().filter { $0.deleted == nil }.count
-        return current == after ? "演示库仍有 \(current) 项" : "演示库将从 \(current) 项变为 \(after) 项"
     }
 
     @ViewBuilder private func selectionSummary(_ summary:ImportSummary) -> some View {
@@ -338,24 +333,19 @@ struct ImportCenter:View {
         let choice = flow.allocation
         let distribution = flow.distribution
         let blocked = !(distribution?.unplaced.isEmpty ?? true)
-        let moving = (distribution?.moveCount ?? 0) > 0
-        let calculating = !m.demo && !empty && choice == nil
+        let moves = distribution?.moveCount ?? 0
+        let calculating = !empty && choice == nil
         VStack(alignment:.leading,spacing:7) {
             if empty {
                 Text(allowed ? "还没有选择素材" : (migrating ? "没有可迁移的原件" : "本次没有可导入的素材")).font(.headline)
                 Text(allowed ? "点按缩略图即可选择。" : "点按缩略图可核对跳过的原因。")
                     .font(.callout).foregroundStyle(Color.muted)
-            } else if m.demo {
-                Text(restoring ? summary.actions : demoCount(summary)).font(.headline)
-                if let target = flow.to { ImportDistribution(simulating:target,rows:summary.chosen) }
             } else {
                 HStack(spacing:10) {
-                    Text(summary.actions).font(.system(size:15,weight:.semibold)).lineLimit(1)
-                    Text(restoring ? "无需重新复制" : sizeText(summary.bytes)).foregroundStyle(Color.muted)
-                    if !flow.skipped.isEmpty {
-                        Text("\(flow.skipped.count) 个位置未参与").font(.callout).foregroundStyle(Color.warn)
-                            .help(flow.skipped.joined(separator:"\n"))
-                    }
+                    Text(summary.actions).font(KeptUI.body.weight(.semibold))
+                        .fixedSize(horizontal:false,vertical:true).monospacedDigit()
+                    Text(restoring ? "无需重新复制" : "\(summary.files) 个文件 · "+sizeText(summary.bytes))
+                        .foregroundStyle(Color.muted).monospacedDigit().fixedSize()
                     if choice != nil {
                         Button("分配明细") { showDistribution = true }
                             .font(.callout).foregroundStyle(Color.accentInk).fixedSize()
@@ -365,8 +355,13 @@ struct ImportCenter:View {
                 if let choice {
                     ImportDistribution(proposal:choice,balance:flow.balance)
                     if let distribution, blocked {
-                        Text("空间不足，\(distribution.unplaced.count) 项放不下。请减少选择或接入硬盘后重新检查。")
-                            .font(.callout).foregroundStyle(Color.warn)
+                        Text("空间不足，\(distribution.unplaced.count) 项放不下。本次不会写入或迁移，请减少选择或接入硬盘后重新检查。")
+                            .font(KeptUI.body).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
+                    }
+                    if !flow.skipped.isEmpty {
+                        Text("\(flow.skipped.count) 个位置未参与分配，请查看分配明细。")
+                            .font(KeptUI.caption).foregroundStyle(Color.warn)
+                            .help(flow.skipped.joined(separator:"\n"))
                     }
                 } else {
                     Text("正在计算分配…").font(.callout).foregroundStyle(Color.muted)
@@ -375,30 +370,32 @@ struct ImportCenter:View {
         }.padding(.vertical,14)
         Spacer(minLength:0)
         if !allowed {
-            if !m.demo && !migrating { Button("更换来源…") { flow.pickSource(m) }.buttonStyle(ActionStyle()) }
+            if !migrating { Button("更换来源…") { flow.pickSource(m) }.buttonStyle(ActionStyle()) }
             Button("完成") { m.importing = false }.buttonStyle(ActionStyle(primary:true))
         } else if blocked {
-            Button("重新检查") { flow.analyze(m) }.buttonStyle(ActionStyle())
+            Button("调整存储设置…") { settings = true }.buttonStyle(ActionStyle())
+            Button("重新检查") { flow.analyze(m) }.buttonStyle(ActionStyle(primary:true))
         } else {
             let verb = migrating ? "迁移" : "导入"
-            let action = restoring ? "恢复 \(summary.restores) 项" : (empty ? verb : verb+" \(summary.chosen.count) 项")
+            let action = restoring ? "恢复显示 \(summary.restores) 项" : (empty ? verb : verb+" \(summary.chosen.count) 项")
+            let prefix = moves > 0 ? "迁移 \(moves) 项旧原件并" : ""
+            Button("取消") { m.importing = false }.buttonStyle(ActionStyle())
             Button {
-                flow.run(m,confirmingMigration:moving ? choice?.id : nil)
+                flow.run(m,confirmingMigration:moves > 0 ? choice?.id : nil)
             } label: {
-                Label(m.demo ? (restoring ? "模拟恢复" : "模拟导入") : action,
-                      systemImage:restoring ? "arrow.uturn.backward" : "square.and.arrow.down")
+                Text((m.demo ? "模拟" : "") + prefix + action)
             }.buttonStyle(ActionStyle(primary:true)).fixedSize()
-                .accessibilityHint(moving ? "先按预览方案迁移旧原件，再导入所选素材。" : "")
-                .disabled(empty || calculating).opacity(empty || calculating ? 0.5 : 1)
+                .accessibilityHint(moves > 0 ? "先按预览方案迁移旧原件，再导入所选素材。" : "")
+                .disabled(empty || calculating)
         }
     }
 
     private func footer(_ summary:ImportSummary) -> some View {
         VStack(alignment:.leading,spacing:0) {
-            actions(summary).frame(minHeight:62)
             if !flow.busy, flow.report == nil, let choice = flow.allocation, choice.direct != nil {
-                ImportMigrationNotice(proposal:choice,balance:$flow.balance).padding(.bottom,14)
+                ImportMigrationNotice(proposal:choice,balance:$flow.balance).padding(.top,12)
             }
+            actions(summary).frame(minHeight:68)
         }
     }
 
@@ -413,16 +410,17 @@ struct ImportCenter:View {
                 }
             } else if let result = flow.report {
                 VStack(alignment:.leading,spacing:4) {
-                    Text(batch?.withdrawn == true ? "本批已从图库隐藏" : "已完成 \(result.finished.count) 项").font(.headline)
+                    Text(batch?.withdrawn == true ? "已隐藏 \(result.finished.count) 项，文件仍保留" : "已完成 \(result.finished.count) 项").font(.headline)
+                    if flow.moved > 0 { Text("撤回导入不会移回已迁移的旧原件。").font(KeptUI.caption).foregroundStyle(Color.muted) }
                     if let pending = flow.pending {
-                        Text("还有 \(pending.count) 项未完成，关闭后也可以继续。").font(.callout).foregroundStyle(Color.muted)
+                        Text("还有 \(pending.count) 项未完成，重新接入来源后可继续。").font(KeptUI.caption).foregroundStyle(Color.warn)
                     }
                 }
                 Spacer()
                 if let entry = batch { BatchAction(m:m,entry:entry) }
                 if flow.pending != nil {
                     Button("稍后继续") { m.importing = false }.buttonStyle(ActionStyle())
-                    Button("继续导入") { flow.resume(m) }.buttonStyle(ActionStyle(primary:true))
+                    Button("重试未完成项") { flow.resume(m) }.buttonStyle(ActionStyle(primary:true))
                 } else {
                     Button("完成") { m.go(.all) }.buttonStyle(ActionStyle(primary:true))
                 }

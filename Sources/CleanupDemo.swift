@@ -1,5 +1,17 @@
 import Foundation
 
+extension InsightIndex {
+    // The bundled videos have posters only. Supply the known fixture pair
+    // at the input to the normal comparison and keeper-selection pipeline.
+    func includingSampleMovies(_ assets:[String:Asset]) -> Self {
+        guard assets["1"]?.kind == .video, assets["501"]?.kind == .video,
+              !movies.contains(where:{ $0.contains("501") }) else { return self }
+        var seeded = self
+        seeded.movies.append(["1","501"])
+        return seeded
+    }
+}
+
 extension Catalog {
     // Seed the shipped catalog once, so removing a NAS copy later remains
     // effective across launches. No physical originals are created.

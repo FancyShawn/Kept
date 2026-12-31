@@ -6,6 +6,11 @@ private func exerciseLocalDefaults(_ store:Storage) throws {
           personal.libraries.allSatisfy({ $0.groups.map(\.id) == [.local] && $0.sources.isEmpty }) else {
         throw CatalogError("New libraries must start with local storage only")
     }
+    precondition(personal.firstGroup.name == "日常存储")
+    var legacy = personal
+    legacy.groups[0].name = "原件"
+    let reopened = try store.decode(store.snapshot(legacy))
+    precondition(reopened.firstGroup.name == "原件" && reopened.storageTitle(reopened.firstGroup) == "日常存储")
     var old = personal
     old.groups += StorageGroup.legacyBackups(for:.photos)
     old.libraries[1].groups += StorageGroup.legacyBackups(for:.files)
@@ -24,6 +29,28 @@ private func exerciseLocalDefaults(_ store:Storage) throws {
     }
     review.sources.append(Source(name:"离线归档",groupID:nas.id,path:"/Volumes/Archive",connected:false,medium:.network))
     guard review.hasBackupTarget else { throw CatalogError("Offline NAS must keep annual review available") }
+    var share = review.sources.last!
+    let mounted = PreviewMounts(entries:[.init(root:"/",local:true),.init(root:"/Volumes/Archive",local:false)])
+    let absent = PreviewMounts(entries:[.init(root:"/",local:true),.init(root:"/Volumes/Archive2",local:false)])
+    share.path += "/照片"
+    precondition(BackupConnection(share,demo:false,mounts:mounted) == .mounted)
+    precondition(BackupConnection(share,demo:true,mounts:mounted) == .offline)
+    share.connected = true
+    precondition(BackupConnection(share,demo:false,mounts:absent) == .offline)
+    precondition(BackupConnection(share,demo:false,mounts:PreviewMounts(entries:[])) == .unconfirmed)
+    precondition(BackupConnection(share,demo:true,mounts:nil) == .simulatedOnline)
+    share.path = "/Users/example/Cloud"
+    precondition(BackupConnection(share,demo:false,mounts:absent) == .unconfirmed)
+    share.path = ""
+    precondition(BackupConnection(share,demo:false,mounts:mounted) == .unbound)
+    share.inventory = Inventory(date:Date(),origin:"导入清单",files:[])
+    precondition(BackupConnection(share,demo:false,mounts:absent) == .listing)
+    share.inventory?.aliScope = AliInventory.Scope(account:"example",drive:.backup,folder:"photos")
+    precondition(BackupConnection(share,demo:false,mounts:absent) == .unconfirmed)
+    precondition(BackupConnection.summary([.mounted,.offline]) == .partialOffline(1,2))
+    precondition(BackupConnection.summary([.unbound,.listing]) == .partialUnbound(1,2))
+    precondition(BackupConnection.summary([.offline,.offline]) == .offline)
+    print("PASS · backup mount evidence, unbound and listing-only locations, partial outages and demo isolation")
     review.sources.removeLast()
     guard !review.hasBackupTarget else { throw CatalogError("Last backup location was removed") }
     review.sources.append(Source(name:"清单云盘",groupID:manual.id,connected:false,medium:.cloud))
@@ -49,6 +76,18 @@ private func exerciseLocalDefaults(_ store:Storage) throws {
 func exercisePolicies(_ store:Storage) throws {
     try exerciseLocalDefaults(store)
     var cat = Catalog.example(year:2026)
+    precondition(cat.visibleBackups.map(\.id) == [.cloud,.nas])
+    precondition(!cat.sources.contains { $0.medium == .phone })
+    // Recreate an older saved catalog to exercise backward compatibility.
+    let legacy = StorageGroup.legacyBackups(for:.photos).first { $0.scope == .phone }!
+    var oldCopies = cat.sources[0].copies.filter { ["0","3"].contains($0.id) }
+    for index in oldCopies.indices { oldCopies[index].files.removeAll { $0.ext == "XMP" } }
+    cat.groups.insert(legacy,at:1)
+    cat.sources.insert(Source(name:"手机备份",groupID:legacy.id,copies:oldCopies,medium:.phone),at:3)
+    cat.rememberPhone()
+    cat = try store.decode(store.snapshot(cat))
+    precondition(!cat.shareableBackups.contains(legacy))
+    let prior = cat
     func item(_ id:String) -> Asset { cat.assets().first { $0.id == id }! }
     let window = cat.groups.firstIndex { $0.id == .local }!
     let phone = cat.groups.first { $0.id == .phone }!
@@ -109,7 +148,7 @@ func exercisePolicies(_ store:Storage) throws {
 
     // Imports have no camera or phone prompts. A loose directory must not
     // inherit the phone policy simply because that group is listed first.
-    var automatic = Catalog.example(year:2026)
+    var automatic = prior
     let plan = ImportPlan.sample(automatic,year:2026)!
     let picked = Set(plan.rows.filter(\.recommended).map(\.id))
     var loose = plan.input
@@ -157,6 +196,116 @@ func exercisePolicies(_ store:Storage) throws {
 }
 
 @MainActor
+func exerciseSampleStorage(_ temp:URL) async throws {
+    let store = try Storage(root:temp.appendingPathComponent("sample-storage"))
+    let suite = "kept.sample-storage."+UUID().uuidString
+    let defaults = UserDefaults(suiteName:suite)!
+    defer { defaults.removePersistentDomain(forName:suite) }
+    let original = Catalog.example(year:2026)
+    try store.save(original)
+    let m = try Model(store,sample:true,defaults:defaults)
+    let existing = m.cat.sources.map(\.id)
+    precondition(m.cat.current.hotStorage == nil && m.cat.hotSettings == nil)
+    precondition(m.cat.storagePreferences?.memberIDs == Array(existing.prefix(2)))
+    precondition(m.settingsPages.contains(.storage) && m.cat.visibleBackups.count == 2)
+    let disk = m.cat.sources[1]
+    m.toggleSampleConnection(disk)
+    try m.saveManagedStorage(keeping:[disk],adding:[],recentMonths:12,reserveBytes:0,years:5,scope:.recent)
+    try m.openLibrary(true)
+    precondition(m.cat.sources.map(\.id) == existing && m.cat.sources[1].connected != disk.connected)
+    precondition(m.cat.storagePreferences?.recentMonths == 12 && m.cat.hotGroup?.years == 5)
+    precondition(m.cat.hotSettings == nil && !m.cat.sources.contains(where:\.isManagedOriginals))
+    var backup = StorageGroup.backup(.network)
+    backup.name = "模拟位置"
+    let source = Source(name:backup.name,groupID:backup.id,medium:.network)
+    let library = m.cat.current.id
+    var unsupported = backup
+    unsupported.scope = .phone
+    do {
+        try await m.addBackup(source,group:unsupported,joining:false,library:library,request:nil)
+        preconditionFailure("New backups must not use the retired phone scope")
+    } catch is CatalogError {}
+    precondition(m.cat.group(unsupported.id) == nil)
+    do {
+        try await m.addBackup(source,group:backup,joining:false,library:library,request:.folder)
+        preconditionFailure("Demo must not process real requests")
+    } catch is CatalogError {}
+    try await m.addBackup(source,group:backup,joining:false,library:library,request:nil)
+    precondition(m.cat.visibleBackups.last == backup && m.cat.sources.last?.path == "")
+    m.recheck(source) { _ in preconditionFailure("Demo must not choose real evidence") }
+    precondition(m.job == nil && m.demo && m.status.contains("演示数据"))
+    try m.withdrawBackup(backup.id,expected:[source.id],library:library,revision:m.cat.current.revision)
+    precondition(!m.cat.activeStorageGroups.contains(backup))
+    try m.restoreDirectory()
+    precondition(m.cat.visibleBackups.contains(backup))
+    let nas = m.cat.sources.first { $0.medium == .network && !$0.copies.isEmpty }!
+    let yearly = ManualPlan(source:nas,group:m.cat.group(nas.groupID)!,year:2026,now:2026,all:m.all)
+    let receipt = try yearly.sampleReceipt(from:nas,in:m.cat,recovered:false)
+    precondition(!receipt.files.isEmpty && receipt.files.allSatisfy { $0.sha256 == nil })
+    var trash = m.cat
+    trash.deleted["32"] = Date()
+    let pending = try TrashPlan(["32"],in:trash).result()
+    let cleanup = try NASCleanup("32",sourceID:nas.id,in:pending)
+    precondition((try? cleanup.openShare()) == nil)
+    let cleaned = try cleanup.result()
+    precondition(cleaned.current.pendingCleanup?["32"]?.locations[nas.id] == nil)
+    let listed = try SampleCheck.listing(relative:true).read(nas,in:m.cat)
+    precondition(!listed.verifiedIndex && listed.inventory?.listingLibrary == m.cat.current.name)
+    let verified = try SampleCheck.contents.read(listed,in:m.cat)
+    precondition(verified.verifiedIndex && verified.copies.count == nas.copies.count)
+    let device = m.cat.devices[0]
+    let written = try DeviceMetadata.simulateWrite(device.id,catalog:m.cat)
+    precondition(written.lastRevision == 1 && written.savedDigest != nil && written.root.isEmpty)
+    precondition((try? DeviceMetadata.write(device.id,catalog:m.cat)) == nil)
+    let audit = try OriginalAudit.run(m.cat,root:store.root,offset:nil)
+    precondition(audit.checked > 0 && audit.skipped == 0 && audit.issues.isEmpty)
+    let rotation = try OriginalAudit.run(m.cat,root:store.root,offset:0)
+    precondition(rotation.checked == 20 && rotation.sample)
+    m.scan(source)
+    precondition(m.demo && !m.busy)
+    let flow = ImportFlow()
+    flow.sample(m)
+    precondition(flow.allocation?.session.targets.count == 2 && flow.selected.count == 4)
+    flow.chooseTarget(disk,model:m)
+    precondition(flow.allocation?.session.targets.map(\.id) == [disk.id])
+    m.toggleSampleConnection(disk)
+    flow.run(m)
+    precondition(flow.report == nil && !flow.notice.isEmpty)
+    flow.chooseTarget(nil,model:m)
+    precondition(flow.allocation?.session.targets.count == 1 && flow.skipped.count == 1)
+    let before = m.all.count
+    flow.run(m)
+    precondition(flow.report?.finished.count == 4 && m.all.count == before+2 && flow.batchID != nil)
+    let inspected = try OriginalAudit.run(m.cat,root:store.root,offset:nil)
+    precondition(inspected.skipped > 0)
+    m.toggleSampleConnection(disk)
+    try m.saveManagedStorage(keeping:[],adding:[],recentMonths:12,reserveBytes:0,years:5)
+    precondition(m.cat.storagePreferences?.diskIDs == [] && m.cat.sources.contains(where:{ $0.id == disk.id }))
+    try m.saveManagedStorage(keeping:[],adding:m.availableHotDisks,recentMonths:12,reserveBytes:0,years:5)
+    let preview = try await HotSession.preview(from:nil,library:m.cat,cache:store.cache) { _ in }
+    precondition(preview.optimizing && preview.targets.count == 2 && preview.targets.allSatisfy { $0.identity == nil })
+    m.chooseBackupDestination()
+    precondition(m.backupDestination != nil && m.mirror == nil && defaults.string(forKey:"externalSnapshots") == nil)
+    let demoTitle = m.cat.backupTitle(.nas)
+    try m.renameBackup(.nas,to:"家庭归档",token:LibraryEditToken(m.cat))
+    let personal = try store.load(false)
+    precondition(personal == nil)
+    print("PASS · same allocator, manual destination, stale and offline mounts, audit rotation, no personal writes")
+    try m.openLibrary(false)
+    precondition(m.hotSetupRequired && m.cat.storagePreferences == nil && m.cat.sources.isEmpty)
+    precondition(!m.cat.groups.contains { $0.customBackupName != nil })
+    precondition(m.backupDestination == nil)
+    try m.openLibrary(true)
+    precondition(m.cat.storageTitle(m.cat.group(.nas)!) == "家庭归档")
+    try m.renameBackup(.nas,to:demoTitle,token:LibraryEditToken(m.cat))
+    precondition(m.cat.group(.nas)?.customBackupName == nil)
+    precondition(m.backupDestination != nil && m.cat.storagePreferences?.recentMonths == 12 && m.cat.hotSettings == nil)
+    m.switchLibrary(m.cat.libraries[1].id)
+    precondition(m.cat.storagePreferences == nil && !m.settingsPages.contains(.storage))
+    print("PASS · existing demo storage, isolated preferences, simulated backup and undo, library switching")
+}
+
+@MainActor
 func exerciseBackupLayers(_ temp:URL) throws {
     let store = try Storage(root:temp.appendingPathComponent("layers"))
     let suite = "kept.layers."+UUID().uuidString
@@ -178,6 +327,76 @@ func exerciseBackupLayers(_ temp:URL) throws {
     precondition(!m.all[0].needsBackup(2026) && !m.all[0].expired(2026))
     precondition(GroupCoverage(backup,assets:m.all,year:2026).total == 0 && BackupGap(m.all[0],in:cold,year:2026) == nil)
     let nas = Source(name:"NAS",groupID:backup.id,path:"/Volumes/Alpha/Album",connected:false,medium:.network)
+    var protection = m.cat
+    var archive = nas
+    archive.copies = [copy]
+    protection.sources.append(archive)
+    precondition(protection.assets()[0].copyProtection == .independent)
+    var scope = protection.groups[0]
+    scope.scope = .recent
+    scope.years = 3
+    protection.groups[0] = scope
+    let olderAssets = protection.assets()
+    precondition(!scope.applies(olderAssets[0],2026) && scope.applies(olderAssets[0],2024))
+    precondition(EarlierOriginals(olderAssets,group:scope,year:2026).onMac == 1)
+    precondition(EarlierOriginals(olderAssets,group:scope,year:2024).items.isEmpty)
+    var original = olderAssets[0]
+    let recorded = RecordedOriginalYears(olderAssets,group:scope.id)
+    precondition(recorded.years == [original.year],"rollover changes policy, never the recorded years")
+    for i in original.locations.indices { original.locations[i].source.connected = false }
+    original.day = "2026-01-01"
+    let separate = RecordedOriginalYears(olderAssets+[original],group:scope.id)
+    precondition(separate.label == "2 个年份" && separate.fullLabel.contains("2026"))
+    original.dateDisputed = true
+    precondition(RecordedOriginalYears([original],group:scope.id).undated == 1)
+    original.dateDisputed = false
+    original.releasedIDs = Set(original.locations.map { $0.source.id })
+    precondition(RecordedOriginalYears([original],group:scope.id).years.isEmpty)
+    print("PASS · original years include offline and older records without inventing missing years")
+    precondition(StorageSafety(items:olderAssets).protected == 1)
+    precondition(StorageSafety(items:protection.assets().map { item in
+        var a = item; a.deleted = Date(); return a
+    }).total == 0)
+    var backupOnly = olderAssets[0]
+    backupOnly.locations.removeAll { !$0.source.remote }
+    precondition(StorageSafety(items:[backupOnly]).risks == [.backup])
+    var localOnly = olderAssets[0]
+    localOnly.locations.removeAll { $0.source.remote }
+    precondition(StorageSafety(items:[localOnly]).risks == [.local])
+    var lost = olderAssets[0]
+    lost.locations = []
+    precondition(StorageSafety(items:[lost]).risks == [.missing])
+    var shared = olderAssets[0]
+    shared.locations[1].source.path = "/Users/test/Simulated NAS"
+    precondition(StorageSafety(items:[shared]).risks == [.review])
+    shared.locations[0].source.medium = .cloud
+    shared.locations[0].source.groupID = archive.groupID
+    shared.locations[0].source.path = "/Volumes/Second/Files"
+    precondition(StorageSafety(items:[shared]).risks == [.review])
+    shared.locations[0].source.groupID = cold.id
+    shared.locations[1].source.path = "/Volumes/Alpha/Album"
+    shared.locations[0].device = StorageDevice(name:"A",medium:.disk,volumeID:"VOLUME")
+    shared.locations[1].device = StorageDevice(name:"B",medium:.disk,volumeID:"volume")
+    precondition(StorageSafety(items:[shared]).risks == [.review])
+    print("PASS · whole-library safety includes older years, allows offline evidence and rejects duplicate storage")
+    // The latest Mac scan found a different photo. Only the NAS still has 1.JPG.
+    protection.sources[0].copies[0].files[0].hash = String(repeating:"c",count:64)
+    func statusOfFirst() -> CopyProtection? {
+        protection.assets().first { $0.id == copy.id }?.copyProtection
+    }
+    precondition(statusOfFirst() == .single)
+    precondition(protection.visibleBackups.map(\.id) == [backup.id])
+    var listing = Source(name:"网盘",groupID:cold.id,medium:.cloud)
+    listing.inventory = Inventory(date:Date(),origin:"JSON",files:[.init(path:"1.JPG",size:1)])
+    protection.sources.append(listing)
+    precondition(statusOfFirst() == .oneVerified)
+    protection.sources.removeLast()
+    var alias = archive
+    alias.id = UUID().uuidString
+    alias.path = "/Volumes/Alpha/Second"
+    protection.sources.append(alias)
+    precondition(statusOfFirst() == .shared)
+    print("PASS · daily storage and backup retain their roles when the NAS holds the only verified copy")
     var value = m.cat
     value.sources.append(nas)
     try m.commit(value)
@@ -209,6 +428,48 @@ func exerciseBackupLayers(_ temp:URL) throws {
     value.sources.append(extra)
     try m.commit(value)
     precondition(m.cat.backupGroups.map(\.id) == [backup.id,cold.id] && m.all[0].gaps(2026).count == 2)
+    let members:Set<String> = [cloud.id,extra.id]
+    let before = m.cat.sources.map(\.id)
+    let revision = m.cat.current.revision
+    let library = m.cat.current.id
+    precondition((try? m.withdrawBackup(cold.id,expected:[cloud.id],library:library,revision:revision)) == nil)
+    precondition((try? m.withdrawBackup(cold.id,expected:members,library:library,revision:revision-1)) == nil)
+    precondition((try? m.withdrawBackup(.local,expected:[mac.id],library:library,revision:revision)) == nil)
+    precondition(m.cat.sources.map(\.id) == before)
+    try m.withdrawBackup(cold.id,expected:members,library:library,revision:revision)
+    precondition(m.cat.sources.map(\.id) == [mac.id,nas.id])
+    precondition(m.cat.visibleBackups.map(\.id) == [backup.id])
+    let roundTrip = try store.decode(store.snapshot(m.cat))
+    precondition(roundTrip.current.lastWithdrawal?.members.count == 2)
+    m.apply(roundTrip)
+    try m.restoreDirectory()
+    precondition(m.cat.sources.map(\.id) == before && m.undoDirectory == nil)
+    var repeated = m.cat
+    repeated.sources[2].name = "阿里云盘"
+    repeated.sources[3].name = "阿里云盘"
+    precondition(repeated.backupTitle(cold.id) == "阿里云盘（2 个位置）")
+    precondition(repeated.backupLocationName(repeated.sources[2]) != repeated.backupLocationName(repeated.sources[3]))
+    print("PASS · whole backup withdrawal guards membership, restores both locations, preserves originals and disambiguates names")
+
+    let token = LibraryEditToken(m.cat)
+    let generated = m.cat.backupTitle(cold.id)
+    let originalNames = m.cat.sources.map(\.name)
+    for bad in ["   ","A/B",String(repeating:"名",count:81),m.cat.backupTitle(backup.id)] {
+        precondition((try? m.renameBackup(cold.id,to:bad,token:token)) == nil)
+    }
+    precondition((try? m.renameBackup(.local,to:"无效",token:token)) == nil)
+    try m.renameBackup(cold.id,to:"  家庭影像  ",token:token)
+    precondition((try? m.renameBackup(cold.id,to:"过期操作",token:token)) == nil)
+    try m.openLibrary(false)
+    precondition(m.cat.backupTitle(cold.id) == "家庭影像" && m.cat.storageTitle(m.cat.group(cold.id)!) == "家庭影像")
+    precondition(m.cat.sources.map(\.name) == originalNames && m.cat.sources.map(\.id) == before)
+    try m.withdrawDirectory(extra.id)
+    precondition(m.cat.backupTitle(cold.id) == "家庭影像")
+    try m.restoreDirectory()
+    try m.renameBackup(cold.id,to:generated,token:LibraryEditToken(m.cat))
+    precondition(m.cat.group(cold.id)?.customBackupName == nil && m.cat.backupTitle(cold.id) == generated)
+    print("PASS · backup rename persists across reopen and membership changes, reset restores automatic naming")
+
     duplicate = value
     duplicate.sources[3].path = "/Volumes/Beta/Other"
     precondition((try? m.commit(duplicate)) == nil)

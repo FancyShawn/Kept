@@ -21,9 +21,18 @@ struct AssetLibrary:Identifiable,Codable {
     var revision = 1
     var lastWithdrawal:WithdrawnDirectory?
     var mediaProjects:[MediaProject]?
-    // A manual edit without a project member means "annual only".
-    var projectEdits:[String:Date]?
+    var projectOrigin:ProjectOrigin?
+    var clearedFavorites:Set<String>?
+    var clearedCategories:Set<String>?
+    var clearedDates:Set<String>?
+    var pendingFolders:[String:Set<String>]?
+    var restoredRevisions:[String:Int]?
+    var removedProjectIDs:Set<UUID>?
+    var annualArchiveIDs:Set<String>?
     var yearOverrides:[String:Int]?
+    var captureEdits:[String:CaptureStamp]?
+    var lastCaptureEdit:[String:CaptureBefore]?
+    var versionDecisions:[VersionDecision]?
     var imageCategories:[String:ImageCategory]?
     var removedSamples:Set<String>?
     var cleanupDemoSeeded:Bool?
@@ -65,6 +74,8 @@ struct StorageDevice:Identifiable,Codable {
     var volumeID:String?
     var lastWrite:Date?
     var savedDigest:String?
+    var simulatedMetadata:Data?
+    var syncProjects:Bool?
     var lastRevision:Int?
 }
 

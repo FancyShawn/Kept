@@ -5,7 +5,11 @@ const vm = require("node:vm");
 const html = fs.readFileSync("AnnualInventory.html","utf8");
 const script = html.match(/<script>([\s\S]+)<\/script>/)[1];
 assert.match(html,/connect-src 'none'/);
-const inputs = {folder:{addEventListener(type,handler){this.change=handler}},save:{},status:{}};
+const inputs = {
+  folder:{addEventListener(type,handler){this.change=handler}},
+  year:{value:"",addEventListener(type,handler){this.input=handler}},
+  save:{},status:{}
+};
 const context = {document:{getElementById:key=>inputs[key]},URL,Blob};
 vm.runInNewContext(script,context);
 const selected = ["2025/旅行/a.HEIC","2025/旅行/a.MOV","2025/旅行/a.XMP","2025/readme.txt","2025/.hidden/foo.JPG","2025/Photos.photoslibrary/p.jpg"];
@@ -22,6 +26,17 @@ assert.throws(()=>context.buildAnnualList([file("2025/a.jpg"),file("2024/b.jpg")
 assert.equal(context.buildAnnualList([file("旧相册/杭州/a.jpg")],"2022").year,2022);
 assert.throws(()=>context.buildAnnualList([file("2025/a.jpg")],"2022"));
 assert.throws(()=>context.buildAnnualList([file("甲/a.jpg"),file("乙/b.jpg")],"2022"));
+inputs.folder.files = [{...file("2025/旅行/视频.mov"),size:1_450_000_000}];
+inputs.folder.change();
+assert.match(inputs.status.textContent,/1\.45 GB/);
+assert.equal(inputs.status.title,"1450000000 字节");
+assert.equal(inputs.save.download,"在册-目标清单-2025.json");
+assert.equal(inputs.save.hidden,false);
+inputs.year.value = "2024";
+inputs.year.input();
+assert.equal(inputs.save.hidden,true);
+assert.equal(inputs.folder.value,"");
+inputs.year.value = "";
 inputs.folder.files = [file("照片/未分类.jpg")];
 inputs.folder.change();
 assert.equal(inputs.save.hidden,true);

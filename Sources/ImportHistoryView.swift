@@ -6,18 +6,19 @@ struct ImportNoticeView:View {
 
     var body:some View {
         HStack(spacing:14) {
-            Text((m.demo ? "演示库 · " : "") + (notice.withdrawn ? "已撤回" : (notice.restored ? "已恢复" : "已导入")) + " \(notice.count) 项")
-                .monospacedDigit()
+            Text((m.demo ? "演示库 · " : "") + (notice.withdrawn ? "已隐藏 \(notice.count) 项，文件仍保留" :
+                  (notice.restored ? "已恢复显示" : "已导入") + " \(notice.count) 项"))
+                .monospacedDigit().font(KeptUI.body)
             if !notice.withdrawn, notice.count >= 3, let event = m.recentEvent(notice.batchID) {
                 Button("查看事件 · \(event.items.count) 项") {
                     m.smartPage = .discover
                     m.showCollection(event)
                     m.dismissImportNotice()
-                }.foregroundStyle(Color.accentInk).help(event.title+"，可在预览后建为项目")
+                }.foregroundStyle(Color.accentInk).help(event.title+"，可在预览后建为相册")
             }
-            Button(notice.withdrawn ? "恢复" : "撤回") { m.toggleImported(notice) }
+            Button(notice.withdrawn ? "恢复显示" : "撤回导入") { m.toggleImported(notice) }
                 .fontWeight(.semibold).foregroundStyle(Color.accentInk)
-                .help(notice.withdrawn ? "恢复本批素材在图库中的显示" : "从图库隐藏本批素材，保留文件")
+                .help(notice.withdrawn ? "恢复本批素材在图库中的显示" : "从图库隐藏本批素材。文件仍保留，已迁移的旧原件不会移回。")
                 .disabled(m.busy || m.importWorking)
             Button { m.dismissImportNotice() } label:{
                 Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
@@ -36,12 +37,12 @@ struct BatchAction:View {
     @State private var confirming = false
     @State private var failure = ""
     var body:some View {
-        let action = entry.withdrawn ? "恢复本批导入" : "撤回本批导入"
-        Button(action) { confirming = true }
+        let action = entry.withdrawn ? "恢复显示" : "撤回导入"
+        Button(action+"…") { confirming = true }
             .buttonStyle(ActionStyle()).disabled(m.busy || m.importWorking)
-            .alert(action+"？",isPresented:$confirming) {
+            .alert(entry.withdrawn ? "恢复显示本批素材？" : "撤回这批导入？",isPresented:$confirming) {
                 Button("取消",role:.cancel) {}
-                Button(entry.withdrawn ? "恢复导入" : "撤回导入") {
+                Button(action) {
                     do {
                         try m.setBatch(entry.id,withdrawn:!entry.withdrawn)
                         if m.importNotice?.batchID == entry.id { m.dismissImportNotice() }
@@ -49,7 +50,7 @@ struct BatchAction:View {
                     catch { failure = error.localizedDescription }
                 }
             } message: {
-                Text(entry.date+" · "+entry.input+"\n写入位置\n"+entry.target+"\n\n只更新本批 \(entry.fileCount) 个文件在图库中的显示状态。不会删除、移动或重新复制文件。")
+                Text(entry.date+" · "+entry.input+"\n写入位置\n"+entry.target+"\n\n只更新本批 \(entry.fileCount) 个文件在图库中的显示状态。文件仍保留，已迁移的旧原件不会移回。")
             }
             .alert("无法更新导入记录",isPresented:Binding(get:{!failure.isEmpty},set:{ if !$0 { failure = "" } })) {
                 Button("好") { failure = "" }
@@ -60,12 +61,25 @@ struct BatchAction:View {
 struct ImportHistoryView:View {
     @ObservedObject var m:Model
     @Environment(\.dismiss) private var dismiss
+    @State private var expanded:UUID?
     var body:some View {
         let entries = m.importHistory
+        let records = Dictionary(grouping:m.cat.sources.flatMap { source in
+            (source.batches ?? []).map { (source:source,batch:$0) }
+        },by:{ $0.batch.operation })
+        // A history row needs at most three local posters. Avoid copying the
+        // whole library into a second asset index whenever a row expands.
+        let coverIDs = Set(records.values.flatMap { parts in
+            parts.lazy.flatMap { $0.batch.files }.prefix(9).map(\.hash)
+        })
+        let assets = m.all.reduce(into:[String:Asset]()) { result,asset in
+            if coverIDs.contains(asset.id) { result[asset.id] = asset }
+        }
         VStack(alignment:.leading,spacing:16) {
             HStack {
-                Text("导入记录").font(.title2.bold())
-                Text(m.demo ? "演示库" : m.cat.current.name).foregroundStyle(Color.muted)
+                Text("导入记录").font(KeptUI.title)
+                Text(m.cat.current.name + (m.demo ? " · 演示库" : " · 个人库")).foregroundStyle(Color.muted)
+                    .lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
             }
@@ -77,39 +91,85 @@ struct ImportHistoryView:View {
                         .foregroundStyle(Color.muted)
                 }.frame(maxWidth:.infinity,minHeight:142).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
             } else {
-                ScrollView {
+                Text("撤回会隐藏本批导入记录对应的素材，其他位置的副本仍可见。文件仍保留，已迁移的旧原件不会移回。")
+                    .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                KeptScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(entries) { entry in
                             if entry.id != entries.first?.id { Divider() }
-                            historyRow(entry).padding(.vertical,14)
+                            let parts = records[entry.id] ?? []
+                            let covers = parts.lazy.flatMap { $0.batch.files }.prefix(9).compactMap { assets[$0.hash] }.prefix(3)
+                            historyRow(entry,covers:Array(covers)).padding(.vertical,18)
+                            if expanded == entry.id {
+                                ForEach(parts,id:\.batch.id) { location in
+                                    files(location.batch,at:location.source).padding(.bottom,14)
+                                }
+                            }
                         }
-                    }.padding(.horizontal,16)
-                }.frame(height:340).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-                Text("撤回后本批素材从图库隐藏，文件仍留在原处，可随时恢复。")
-                    .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                    }
+                }.frame(height:min(380,(NSScreen.main?.visibleFrame.height ?? 800)-260))
             }
-        }.padding(24).frame(width:640).background(Color.shelf).tint(.accentInk)
+        }.padding(24).frame(width:690).background(Color.plane).buttonStyle(.plain).tint(.accentInk)
     }
-    private func historyRow(_ entry:BatchEntry) -> some View {
+    private func historyRow(_ entry:BatchEntry,covers:[Asset]) -> some View {
         return HStack(spacing:16) {
+            Button { toggle(entry) } label:{
+                ZStack {
+                    if covers.isEmpty {
+                        Image(systemName:entry.withdrawn ? "eye.slash" : "photo.stack")
+                            .font(.title2).foregroundStyle(Color.muted).frame(width:70,height:54)
+                            .background(Color.surface,in:RoundedRectangle(cornerRadius:KeptUI.photoRadius))
+                    } else {
+                        ForEach(covers.indices.reversed(),id:\.self) { index in
+                            let shape = RoundedRectangle(cornerRadius:KeptUI.photoRadius)
+                            MediaFrame(asset:covers[index],store:m.store,revision:m.previewRevision)
+                                .frame(width:68,height:52).clipShape(shape)
+                                .overlay { shape.strokeBorder(Color.plane,lineWidth:2) }
+                                .offset(x:CGFloat(index-1)*5,y:CGFloat(1-index)*4)
+                        }
+                    }
+                }.frame(width:80,height:64).contentShape(Rectangle())
+            }.accessibilityLabel("查看 "+entry.input+" 的导入详情")
             VStack(alignment:.leading,spacing:5) {
                 HStack {
-                    Text(entry.input).lineLimit(1).font(.headline).truncationMode(.middle)
-                    Text(entry.date).font(.caption).foregroundStyle(Color.muted)
+                    Text(entry.input).lineLimit(1).font(KeptUI.body.weight(.semibold)).truncationMode(.middle).help(entry.input)
+                    Text(entry.date).font(KeptUI.caption).foregroundStyle(Color.muted).fixedSize()
                 }
                 Text(entry.summary).foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled).help(entry.target)
                 HStack {
-                    Text("本批 \(entry.fileCount) 个文件 · 完成 \(entry.completed) 项")
+                    Text("完成 \(entry.completed) 项 · \(entry.fileCount) 个文件").monospacedDigit()
                     if let project = m.cat.projects.first(where:{ $0.id == entry.projectID }) {
                         Text(project.name).lineLimit(1).foregroundStyle(Color.accentInk)
                     }
-                    if entry.incomplete { Text("部分完成").foregroundStyle(Color.warn) }
-                    if !entry.indexed { Text("导入时未重扫").foregroundStyle(Color.warn) }
-                    if entry.withdrawn { Text("已撤回").foregroundStyle(Color.accentInk) }
-                }.font(.caption)
+                }.font(KeptUI.caption)
+                if entry.incomplete || !entry.indexed {
+                    Text([entry.incomplete ? "部分完成" : nil,!entry.indexed ? "导入时未重扫" : nil]
+                        .compactMap { $0 }.joined(separator:" · ")).font(KeptUI.caption).foregroundStyle(Color.warn)
+                }
+                if entry.withdrawn {
+                    Text("已隐藏 \(entry.completed) 项，文件仍保留").font(KeptUI.caption).foregroundStyle(Color.muted)
+                }
             }.frame(maxWidth:.infinity,alignment:.leading)
+            Button(expanded == entry.id ? "收起" : "详情") { toggle(entry) }
+                .foregroundStyle(Color.accentInk).accessibilityValue(expanded == entry.id ? "已展开" : "已收起")
             BatchAction(m:m,entry:entry)
         }
+    }
+    private func toggle(_ entry:BatchEntry) {
+        expanded = expanded == entry.id ? nil : entry.id
+    }
+
+    private func files(_ batch:ImportBatch,at source:Source) -> some View {
+        LazyVStack(alignment:.leading,spacing:8) {
+            Label(source.displayName,systemImage:source.symbol).fontWeight(.medium)
+            Text(source.path.isEmpty ? "本批记录中的相对路径" : source.path)
+                .foregroundStyle(Color.muted).textSelection(.enabled)
+            ForEach(batch.files.indices,id:\.self) { index in
+                Text(batch.files[index].file).font(KeptUI.caption)
+                    .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+            .padding(16).background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
     }
 }

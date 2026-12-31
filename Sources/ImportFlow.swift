@@ -66,7 +66,6 @@ final class ImportFlow: ObservableObject {
 
     var skipped:[String] { session?.skipped ?? [] }
     @Published var moved = 0
-    @Published var demoBefore:Int?
     @Published var allocated = [UUID:String]()
     var previewFolder:URL? { session?.previews.root }
     private var work: Task<Void,Never>?
@@ -78,7 +77,6 @@ final class ImportFlow: ObservableObject {
         prepared = nil
         needsAccessConfirmation = false
         moved = 0
-        demoBefore = nil
         allocated = [:]
         plan = nil
         report = nil
@@ -104,7 +102,7 @@ final class ImportFlow: ObservableObject {
         guard !busy, !resuming, report == nil, let old = plan else { return }
         let project = projects(model).first { $0.id == projectID }
         // Reuse the same source scan and destination identity as the preview.
-        // Changing a project must change both the displayed paths and the writer.
+        // Rebuild the destination paths and recheck exclusions.
         let next:ImportPlan
         if let session {
             let revised = session.selecting(project)
@@ -123,12 +121,24 @@ final class ImportFlow: ObservableObject {
     }
     func sample(_ model:Model) {
         reset()
-        guard let plan = ImportPlan.sample(model.cat,year:model.current,project:projects(model).first { $0.id == projectID }) else {
-            notice = "请先在存储管理中模拟接入 Mac 或移动硬盘。"; return
+        guard model.demo else { return }
+        let input:Source
+        if let id = model.appleMigrationID {
+            guard let source = model.cat.appleSources.first(where:{ $0.id == id && $0.connected }) else {
+                notice = "该图库已离线或解除关联。"; return
+            }
+            input = source
+        } else if let source = from {
+            input = source
+        } else {
+            input = ImportPlan.sampleSource(model.cat,year:model.current)
         }
-        from = plan.input
-        to = plan.destination
-        set(plan)
+        from = input
+        do {
+            let preview = try HotSession.sample(from:input,library:model.cat,cache:model.store.cache,
+                                               project:projects(model).first { $0.id == projectID },only:to?.id)
+            usePreview(preview)
+        } catch { notice = error.localizedDescription }
     }
     func loadPending(_ model:Model) {
         guard !model.demo, !busy else { return }
@@ -154,7 +164,7 @@ final class ImportFlow: ObservableObject {
         }
         let existing = model.cat.projects.contains { $0.id == saved.projectID }
         guard saved.projectID == nil || existing || saved.draftProject != nil else {
-            notice = "原项目已删除，请重新选择来源。"
+            notice = "原相册已删除，请重新选择来源。"
             return
         }
         draftProject = existing ? nil : saved.draftProject
@@ -176,9 +186,28 @@ final class ImportFlow: ObservableObject {
     }
 
     func pickSource(_ model:Model) {
-        guard !busy, !model.demo else { return }
+        guard !busy else { return }
+        if model.demo {
+            let sheet = NSAlert()
+            sheet.messageText = "选择示例来源"
+            sheet.informativeText = "只使用演示素材，不读取本机目录。"
+            sheet.addButton(withTitle:"Apple 照片导出")
+            sheet.addButton(withTitle:"相机卡")
+            sheet.addButton(withTitle:"取消")
+            let choice = sheet.runModal()
+            guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
+            var source = ImportPlan.sampleSource(model.cat,year:model.current)
+            if choice == .alertSecondButtonReturn {
+                source.name = "相机卡"
+                source.copies = Array(source.copies.prefix(2))
+            }
+            from = source
+            sample(model)
+            return
+        }
         let picker = NSOpenPanel()
-        picker.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        picker.directoryURL = model.importDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+        model.importDirectory = nil
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
         picker.prompt = "选择"
@@ -227,6 +256,8 @@ final class ImportFlow: ObservableObject {
         work = nil
         canCancel = false
         model.importWorking = false
+        if let report, !report.finished.isEmpty { model.scheduleBackups(\.onImport) }
+        if let report { model.track(.transfer,.imports,report.cancelled ? .cancelled : (report.errors.isEmpty && report.finished == selected ? .done : .failed),items:report.finished.count) }
         if model.importing && report != nil { showSuccess(model) }
     }
     func cancel() {
@@ -324,20 +355,13 @@ final class ImportFlow: ObservableObject {
         guard !summary.chosen.isEmpty else { return }
         guard plan.selectedProject?.id == projectID else { projectChanged(model); return }
         let ids = Set(summary.chosen.map(\.id))
-        if !model.demo {
-            guard let choice = allocation, choice.ids == ids else { return }
-            let distribution = choice.plan(balance)
-            guard distribution.unplaced.isEmpty,
-                  distribution.moveCount == 0 || confirmingMigration == choice.id else { return }
-            do { try model.checkHotContext(choice.session.catalog) }
-            catch { notice = error.localizedDescription; return }
-            execute(choice,distribution:distribution,model:model)
-            return
-        }
-        demoBefore = model.all.filter { $0.deleted == nil }.count
-        let writes = summary.chosen.flatMap { $0.writes.map { ImportFile($0.output) } }
-        let outcome = ImportReport(finished:ids,written:writes,files:writes.count,bytes:summary.bytes)
-        complete(model,outcome,destination:plan.simulatedResult(ids),error:nil)
+        guard let choice = allocation, choice.ids == ids else { return }
+        let distribution = choice.plan(balance)
+        guard distribution.unplaced.isEmpty,
+              distribution.moveCount == 0 || confirmingMigration == choice.id else { return }
+        do { try model.checkHotContext(choice.session.catalog) }
+        catch { notice = error.localizedDescription; return }
+        execute(choice,distribution:distribution,model:model)
     }
 
     private func execute(_ choice:HotProposal,distribution plan:HotDistribution,model:Model) {
@@ -352,6 +376,17 @@ final class ImportFlow: ObservableObject {
         let writes = Dictionary(uniqueKeysWithValues:plan.incoming.values.flatMap { $0 }.map { ($0.id,$0) })
         self.plan = ImportPlan(input:session.plan.input,destination:session.plan.destination,
                                rows:preview.rows.map { writes[$0.id] ?? $0 },project:session.plan.selectedProject)
+        if session.catalog.demo {
+            do {
+                let result = try HotExecution(session:session,distribution:plan).simulate(model:model,draft:draft)
+                batchID = result.operationID
+                if batchID != nil { draftProject = nil }
+                moved = result.moved
+                report = result.report
+                finish(model)
+            } catch { model.track(.transfer,.imports,.failed); notice = error.localizedDescription }
+            return
+        }
         start(model,plan.moveCount > 0 ? "正在检查迁移条件…" : "准备写入…")
         work = Task.detached(priority:.userInitiated) { [self] in
             let snapshot = ImportResume(plan:preview,selected:choice.ids,catalog:session.catalog,
@@ -361,6 +396,7 @@ final class ImportFlow: ObservableObject {
             } catch {
                 await MainActor.run {
                     allocated = [:]
+                    model.track(.transfer,.imports,.failed)
                     notice = "无法保存导入进度，尚未写入原件。"+error.localizedDescription
                     finish(model)
                 }
@@ -390,23 +426,4 @@ final class ImportFlow: ObservableObject {
         model.showImported(batchID:batchID,count:report.finished.count,restored:report.files == 0)
     }
 
-    func complete(_ model:Model,_ outcome:ImportReport,destination:Source?,error:Error?) {
-        var summary = outcome
-        do {
-            if !outcome.finished.isEmpty, let plan {
-                var value = model.cat
-                if let draftProject, projectID == draftProject.id { value.projects.append(draftProject) }
-                let batch = try value.recordImport(plan:plan,report:outcome,destination:destination,projectID:projectID)
-                try model.commit(value)
-                batchID = batch.id
-                draftProject = nil
-                model.previewRevision += 1
-                if let error { summary.warning = "已保存本批写入记录，索引未更新，请重扫目标。"+error.localizedDescription }
-            }
-        } catch {
-            summary.warning = "导入记录保存失败，无法按批撤回，请先核对目标文件。"+error.localizedDescription
-        }
-        report = summary
-        finish(model)
-    }
 }

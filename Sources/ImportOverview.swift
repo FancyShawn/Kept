@@ -151,12 +151,36 @@ struct ImportTile:View {
     @State private var hover = false
     private var selectable:Bool { editing && row.allowed }
     private var name:String { row.incoming.files[0].name }
-    private let shape = RoundedRectangle(cornerRadius:8,style:.continuous)
+    private let shape = RoundedRectangle(cornerRadius:KeptUI.photoRadius,style:.continuous)
+    @FocusState private var focused:Bool
+
+    private var size:String {
+        if row.kind == .restore { return "无需复制" }
+        if row.allowed && !row.writes.isEmpty { return sizeText(row.bytes) }
+        return sizeText(row.incoming.files.reduce(0) { $0+$1.size })
+    }
 
     var body:some View {
+        VStack(spacing:6) {
+            photo
+            Button(action:inspect) {
+                HStack(spacing:8) {
+                    Text(name).font(KeptUI.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(hover ? Color.accentInk : Color.ink)
+                    Spacer(minLength:0)
+                    Text(size).font(KeptUI.caption).foregroundStyle(Color.muted).monospacedDigit().fixedSize()
+                }.contentShape(Rectangle())
+            }.help("查看 "+name+" 的详情").accessibilityLabel("查看 "+name+" 的详情，"+size)
+        }.buttonStyle(.plain)
+            .onHover { hover = $0 }
+            .contextMenu { Button("查看详情",action:inspect) }
+    }
+
+    private var photo:some View {
         ZStack(alignment:.topTrailing) {
             Button(action:selectable ? toggle : inspect) {
                 ImportThumbnail(row:row,demo:demo,staged:staged,cache:cache)
+                    .aspectRatio(1.36,contentMode:.fit)
                     .overlay { if editing && !row.allowed { Color.black.opacity(0.18) } }
                     .overlay(alignment:.topLeading) {
                         if let symbol = row.mediaSymbol {
@@ -182,30 +206,35 @@ struct ImportTile:View {
                     }
                     .overlay(alignment:.bottomTrailing) { if selectable { mark.padding(8) } }
                     .clipShape(shape)
-                    .overlay { shape.strokeBorder(.white.opacity(hover ? 0.62 : 0.1),lineWidth:hover ? 1.5 : 1) }
+                    .overlay {
+                        shape.strokeBorder(selectable && selected ? Color.accentInk : .white.opacity(hover ? 0.62 : 0.1),
+                                           lineWidth:selectable && selected ? 2 : hover ? 1.5 : 1)
+                    }
                     .contentShape(shape)
             }
+            .focused($focused)
+            .onKeyPress(.space) { inspect(); return .handled }
             .accessibilityLabel(name+"，"+(!row.previouslyDeleted ? ImportCategory(row).title : "曾经删除")+(destination.map { "，"+$0 } ?? ""))
             .accessibilityValue(selectable ? (selected ? "已选中" : "未选中") : "仅查看")
+            .accessibilityAddTraits(selectable && selected ? .isSelected : [])
             .accessibilityAction(named:"查看详情") { inspect() }
             .help(name+(destination.map { " · "+$0 } ?? "")+" · "+row.explanation)
-            if hover && selectable {
+            if (hover || focused) && selectable {
                 Button(action:inspect) {
                     Image(systemName:"arrow.up.left.and.arrow.down.right").font(.system(size:12,weight:.semibold))
                         .foregroundStyle(.white).frame(width:26,height:26)
                         .background(.black.opacity(0.56),in:Circle()).contentShape(Circle())
-                }.padding(6).help("放大并查看详情").accessibilityLabel("放大并查看详情")
+                }.padding(6).help("放大并查看详情（空格）").accessibilityLabel("放大并查看详情")
+                    .focusable(false)
             }
-        }.buttonStyle(.plain)
-            .onHover { hover = $0 }
-            .contextMenu { Button("查看详情",action:inspect) }
+        }
     }
 
     private var mark:some View {
-        Circle().fill(selected ? ImportDistribution.color(diskIndex ?? 0,onPhoto:true) : .black.opacity(0.35))
+        Circle().fill(selected ? Color.accentInk : .black.opacity(0.35))
             .overlay {
                 if selected {
-                    Image(systemName:"checkmark").font(.system(size:11,weight:.bold)).foregroundStyle(.black)
+                    Image(systemName:"checkmark").font(.system(size:11,weight:.bold)).foregroundStyle(Color.onAccent)
                 } else { Circle().strokeBorder(.white,lineWidth:1.5) }
             }.frame(width:21,height:21).shadow(color:.black.opacity(0.36),radius:2,y:1)
     }

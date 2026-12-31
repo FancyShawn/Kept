@@ -20,40 +20,48 @@ struct TrashReview:View {
             HStack(spacing:12) {
                 Image(systemName:plan.ids.isEmpty ? "exclamationmark.triangle" : "trash")
                     .font(.system(size:20,weight:.medium))
-                    .foregroundStyle(plan.demo || plan.ids.isEmpty ? Color.muted : Color.dangerInk)
+                    .foregroundStyle(plan.ids.isEmpty ? Color.muted : Color.dangerInk)
                     .frame(width:40,height:40).background(Color.surface,in:Circle())
                 VStack(alignment:.leading,spacing:4) {
                     Text(plan.ids.isEmpty ? "这些素材暂时无法删除" : "\(action) \(plan.ids.count) 项素材？")
-                        .font(.system(size:19,weight:.semibold))
+                        .font(.system(size:20,weight:.semibold))
                     if plan.count > 0 {
                         HStack(spacing:10) {
-                            Text("\(plan.count) 个文件 · \(sizeText(plan.bytes))").foregroundStyle(Color.muted)
+                            Text("\(plan.count) 个受管文件 · \(sizeText(plan.bytes))").monospacedDigit().foregroundStyle(Color.muted)
                             if plan.favorites > 0 {
                                 Label("含 \(plan.favorites) 项收藏",systemImage:"heart.fill").foregroundStyle(Color.warn)
                             }
-                        }.font(.callout)
+                        }.font(KeptUI.caption)
                     }
                 }
             }
             if !plan.ids.isEmpty { Text(consequence).fixedSize(horizontal:false,vertical:true).lineSpacing(3) }
             if plan.count > 0 {
                 let atRisk = plan.items.filter { item in
+                    item.locations.contains { $0.source.storesOriginals(inSample:plan.demo) } &&
                     !item.locations.contains { loc in
-                        !loc.source.isManagedOriginals && loc.source.verifiedIndex &&
+                        !loc.source.storesOriginals(inSample:plan.demo) && loc.source.verifiedIndex &&
                         item.files.allSatisfy { part in loc.copy.files.contains { $0.hash == part.hash } }
                     }
-                }.count
-                if atRisk > 0 && !plan.demo {
-                    Text("\(atRisk) 项未核实有完整的外部副本，可能删掉最后一份原件。")
-                        .font(.callout).foregroundStyle(Color.dangerInk)
                 }
-                ScrollView {
+                if !atRisk.isEmpty {
+                    Label("\(atRisk.count) 项未核实有完整的外部副本，可能删掉最后一份原件。",systemImage:"exclamationmark.triangle")
+                        .font(KeptUI.body.weight(.medium)).foregroundStyle(Color.dangerInk)
+                }
+                KeptScrollView(gutter:.panel) {
                     LazyVStack(alignment:.leading,spacing:8) {
+                        if !atRisk.isEmpty {
+                            Text(atRisk.map(\.name).joined(separator:"、")).font(KeptUI.caption)
+                                .textSelection(.enabled).foregroundStyle(Color.warn)
+                            Divider()
+                        }
                         ForEach(plan.targets) { target in
                             HStack {
-                                Text(target.source.name).fontWeight(.semibold)
+                                Text(target.source.displayName).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                                    .help(target.source.displayName)
                                 Spacer()
                                 Text("\(target.files.count) 个文件 · \(sizeText(target.bytes))")
+                                    .monospacedDigit().fixedSize()
                             }
                             ForEach(target.files.indices,id:\.self) { index in
                                 let part = target.files[index]
@@ -62,38 +70,40 @@ struct TrashReview:View {
                                         .help(target.source.path+"/"+part.file)
                                     Spacer()
                                     Text(sizeText(part.size)).monospacedDigit()
-                                }.font(.caption).foregroundStyle(Color.muted)
+                                }.font(KeptUI.caption).foregroundStyle(Color.muted)
                             }
                         }
                     }.padding(12)
-                }.frame(height:min(182,CGFloat(plan.targets.count*28 + plan.count*24 + 26)))
-                    .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                }.frame(height:min(172,CGFloat(plan.targets.count*28 + plan.count*24 + (atRisk.isEmpty ? 26 : 64))))
+                    .background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
             }
             if plan.skipped > 0 {
                 Text("\(plan.skipped) 项因原件位置、管理权限或文件冲突无法确认，将留在回收站。")
                     .font(.callout).foregroundStyle(Color.warn)
             }
             if !plan.pending.isEmpty {
-                Text("另有 \(plan.pending.count) 项需要核对外部副本，可稍后在「待清理」中处理。")
-                    .font(.callout).foregroundStyle(Color.muted)
+                Text("\(plan.pending.count) 项有外部副本待核对，本次不会删除这些副本。")
+                    .font(KeptUI.body).foregroundStyle(Color.muted)
             }
-            if !plan.demo && !plan.ids.isEmpty {
+            if !plan.ids.isEmpty {
                 Toggle("我已核对范围，知道此操作无法撤销",isOn:$acknowledged).toggleStyle(.checkbox)
             }
             Divider()
             HStack {
                 if !plan.ids.isEmpty {
-                    Text("再次导入相同内容时默认跳过").font(.caption).foregroundStyle(Color.muted)
+                    Text("再次导入相同内容时默认跳过").font(KeptUI.caption).foregroundStyle(Color.muted)
                         .help("在册会保留内容指纹。处理完外部副本提醒后，移除对应文件名和缩略图。")
                 }
                 Spacer()
-                Button(plan.ids.isEmpty ? "知道了" : "取消") { m.trashPlan = nil }.keyboardShortcut(.cancelAction)
+                Button(plan.ids.isEmpty ? "知道了" : "取消") { m.trashPlan = nil }
+                    .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
                 if !plan.ids.isEmpty {
-                    Button(action,role:.destructive) { m.confirmPurge(plan) }
-                        .disabled((!plan.demo && !acknowledged) || m.busy || m.importWorking)
+                    Button(action+" \(plan.ids.count) 项",role:.destructive) { m.confirmPurge(plan) }
+                        .buttonStyle(ActionStyle(danger:true))
+                        .disabled(!acknowledged || m.busy || m.importWorking)
                 }
-            }.buttonStyle(.bordered).controlSize(.large)
-        }.fixedSize(horizontal:false,vertical:true).padding(24).frame(width:490).background(Color.plane)
+            }
+        }.fixedSize(horizontal:false,vertical:true).padding(24).frame(width:532).background(Color.plane)
     }
 }
 
@@ -117,10 +127,10 @@ struct PendingCleanupView:View {
         VStack(alignment:.leading,spacing:0) {
             TrashHeader(m:m,pending:$pending,query:$query,focus:$focused) { EmptyView() }
             if matches.isEmpty {
-                TrashEmptyState(icon:"checkmark.circle",title:"没有待清理的副本",searching:!query.isEmpty,
+                TrashEmptyState(icon:"checkmark.circle",title:"没有待核对的外部副本",searching:!query.isEmpty,
                                 detail:"彻底删除后，仍在其他位置的副本会显示在这里。") { query = "" }
             } else {
-                ScrollView {
+                KeptScrollView {
                     LazyVStack(alignment:.leading,spacing:0) {
                         ForEach(matches,id:\.key) { hash,record in
                             entry(hash,record)
@@ -129,7 +139,16 @@ struct PendingCleanupView:View {
                     }.padding(.top,4)
                 }
             }
-        }.padding(.horizontal,28).background(Color.plane)
+            if m.busy {
+                Divider()
+                HStack(spacing:10) {
+                    ProgressView().controlSize(.small)
+                    Text(m.progress).lineLimit(2).truncationMode(.middle)
+                    Spacer()
+                    if m.job != nil { Button("取消") { m.job?.cancel() }.foregroundStyle(Color.accentInk) }
+                }.frame(height:56)
+            }
+        }.padding(.horizontal,KeptUI.margin).background(Color.plane)
     }
 
     private func entry(_ hash:String,_ item:CleanupItem) -> some View {
@@ -166,59 +185,81 @@ struct PendingCleanupView:View {
                     }.foregroundStyle(Color.accentInk).padding(.trailing,6)
                 }.padding(.vertical,16).contentShape(Rectangle())
             }.buttonStyle(.plain).help(open ? "收起位置详情" : "查看文件路径并核对副本")
+                .accessibilityValue(open ? "已展开" : "已收起")
             if open {
                 VStack(alignment:.leading,spacing:14) {
                     ForEach(entries,id:\.key) { key,location in
-                        locationDetail(hash,key,location,multiple:entries.count > 1)
+                        locationDetail(hash,key,location)
                     }
-                    Text("「确认保留」和「已清理」只移除提醒，不会删除外部文件。").font(.caption).foregroundStyle(Color.muted)
-                }.padding(16).background(Color.shelf,in:RoundedRectangle(cornerRadius:10))
-                    .padding(.leading,74).padding(.bottom,16).padding(.trailing,4)
+                }.padding(.leading,74).padding(.bottom,16)
             }
         }
     }
 
-    private func locationDetail(_ hash:String,_ key:String,_ location:CleanupItem.Location,multiple:Bool) -> some View {
+    private func locationDetail(_ hash:String,_ key:String,_ location:CleanupItem.Location) -> some View {
         let source = m.cat.sources.first { $0.id == key }
-        let nas = !m.demo && source?.medium == .network && !location.apple
-        let eligible = nas && !location.missing && !location.uncertain && source?.verifiedIndex == true
-        return HStack(alignment:.center,spacing:14) {
-            VStack(alignment:.leading,spacing:5) {
-                if multiple {
-                    HStack {
-                        Image(systemName:m.cat.sources.first { $0.id == key }?.symbol ?? "externaldrive")
-                        Text(location.name).fontWeight(.medium)
-                        if location.apple { Text("外部图库仍有原件").foregroundStyle(Color.warn) }
-                        else if location.missing { Text("上次检查缺失").foregroundStyle(Color.warn) }
-                    }
+        let nas = source?.medium == .network && !location.apple
+        let eligible = nas && (!m.demo || source?.connected == true) && !location.missing && !location.uncertain && source?.verifiedIndex == true
+        return VStack(alignment:.leading,spacing:14) {
+            VStack(alignment:.leading,spacing:8) {
+                HStack {
+                    Label(location.name,systemImage:source?.symbol ?? "externaldrive")
+                        .font(KeptUI.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .help(location.name)
+                    if location.apple { Text("外部图库仍有原件").foregroundStyle(Color.warn) }
+                    else if location.missing { Text("上次检查缺失").foregroundStyle(Color.warn) }
+                    else if location.uncertain { Text("仅名称和大小相同，请核对内容").foregroundStyle(Color.warn) }
                 }
-                if location.uncertain && !location.missing {
-                    Text("仅名称和大小相同，请核对内容").foregroundStyle(Color.warn)
-                }
-                Text(location.paths.joined(separator:"\n")).textSelection(.enabled)
-                    .foregroundStyle(Color.ink).fixedSize(horizontal:false,vertical:true)
-                if nas && !eligible {
-                    Text("请挂载 SMB 共享并完成「完整校验」后再删除。").font(.caption).foregroundStyle(Color.muted)
-                }
-            }.frame(maxWidth:.infinity,alignment:.leading)
-            Button("确认保留") { confirm(hash,key,location,keep:true) }
-                .buttonStyle(ActionStyle()).fixedSize()
-            Button("已清理") { confirm(hash,key,location,keep:false) }
-                .buttonStyle(ActionStyle()).fixedSize()
-            if eligible {
-                Button { m.reviewNASCleanup(hash,sourceID:key) } label:{
-                    Label("删除 NAS 副本…",systemImage:"trash").foregroundStyle(Color.dangerInk)
-                }.buttonStyle(ActionStyle()).fixedSize().help("核对文件内容后，确认是否从 SMB 共享删除这些文件")
+                Text(location.paths.joined(separator:"\n")).textSelection(.enabled).font(KeptUI.body)
+                    .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
             }
-        }.disabled(m.busy || m.importWorking)
+            Divider()
+            HStack(spacing:10) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("关闭提醒").font(KeptUI.body.weight(.semibold))
+                    Text("仅关闭这个位置的提醒，不更改外部文件。")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                }
+                Spacer(minLength:0)
+                Button("保留副本…") { confirm(hash,key,location,keep:true) }
+                    .buttonStyle(ActionStyle()).fixedSize()
+                Button("已手动清理…") { confirm(hash,key,location,keep:false) }
+                    .buttonStyle(ActionStyle()).fixedSize()
+            }
+            if nas {
+                Divider()
+                HStack(spacing:14) {
+                    VStack(alignment:.leading,spacing:4) {
+                        Text("从 NAS 删除").font(KeptUI.body.weight(.semibold))
+                        if eligible {
+                            Text(m.demo ? "仅模拟删除上述 \(location.paths.count) 个文件，演示记录无法撤销。" :
+                                    "确认后将校验并删除上述 \(location.paths.count) 个文件，无法撤销。")
+                                .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                        } else {
+                            Text("请先接入 NAS，并在存储管理中完成「完整校验」。")
+                                .font(KeptUI.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                        }
+                    }
+                    Spacer()
+                    Button { m.reviewNASCleanup(hash,sourceID:key) } label:{
+                        Label(m.demo ? "模拟删除 NAS 副本…" : "删除 NAS 副本…",systemImage:"trash")
+                    }.buttonStyle(ActionStyle(danger:true)).fixedSize().disabled(!eligible)
+                        .help("核对文件内容后，确认是否从 SMB 共享删除这些文件")
+                }
+            }
+        }.padding(18).background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
+            .disabled(m.busy || m.importWorking)
     }
 
     private func confirm(_ hash:String,_ key:String,_ location:CleanupItem.Location,keep:Bool) {
         let library = m.cat.current.id, revision = m.cat.current.revision
-        guard m.confirm(keep ? "保留「\(location.name)」中的文件？" : "已在「\(location.name)」清理文件？",
+        guard m.confirm(keep ? "保留「\(location.name)」的副本并关闭提醒？" : "已在「\(location.name)」手动清理文件？",
             "将移除此位置的提醒，不会更改外部文件。所有位置处理完后，仅保留内容指纹。",
-            keep ? "确认保留" : "确认已清理"), library == m.cat.current.id, revision == m.cat.current.revision else { return }
+            "关闭提醒"), library == m.cat.current.id, revision == m.cat.current.revision else { return }
         m.resolveCleanup(key,for:hash)
+        if m.cat.current.pendingCleanup?[hash]?.locations[key] == nil {
+            m.note("已关闭提醒，未更改外部文件")
+        }
     }
 }
 

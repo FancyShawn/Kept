@@ -85,7 +85,7 @@ struct ImportResume:Codable,Identifiable {
                         medium:input.medium,deviceID:input.deviceID,diskUUID:input.diskUUID,appleLibraryID:input.appleLibraryID)
         projectID = plan.selectedProject?.id
         if let draftProject, draftProject.id == plan.selectedProject?.id {
-            self.draftProject = MediaProject(id:draftProject.id,name:draftProject.name,keepLocal:draftProject.keepLocal)
+            self.draftProject = MediaProject(id:draftProject.id,name:draftProject.name,keepLocal:draftProject.keepLocal,separateFolder:draftProject.separateFolder)
         } else { self.draftProject = nil }
         self.targetID = targetID
         self.balance = balance

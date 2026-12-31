@@ -8,7 +8,7 @@ enum CleanupTopic:String,CaseIterable {
         case .temporary: return "临时图片"
         case .quality: return "画面质量"
         case .video: return "重复视频"
-        case .space: return "大文件"
+        case .space: return "空间占用"
         }
     }
     var compares:Bool { self == .similar || self == .video }
@@ -34,14 +34,10 @@ struct CleanupPlan {
     private var comparisons = [Set<String>]()
 
     init(items:[Asset],photos:PhotoIndex,index:InsightIndex,hidden:[String:Set<String>],
-         demo:Bool,category:(Asset)->ImageCategory) {
+         demo:Bool,confirmedVersions:Set<String> = [],category:(Asset)->ImageCategory) {
         let active = items.filter { $0.deleted == nil }
         let assets = Dictionary(uniqueKeysWithValues:active.map { ($0.id,$0) })
-        var details = index
-        if demo, assets["1"]?.kind == .video, assets["501"]?.kind == .video,
-           !details.movies.contains(where:{ $0.contains("501") }) {
-            details.movies.append(["1","501"])
-        }
+        let details = demo ? index.includingSampleMovies(assets) : index
         let rows = SmartCollections(items:active,photos:photos,index:details,page:.cleanup,category:category).rows
         var keep = Set<String>()
         var entries = [CleanupTopic:[CleanupEntry]]()
@@ -81,23 +77,20 @@ struct CleanupPlan {
             }
         }
         for row in rows {
-            switch row.section {
-            case "相近版本","视频比对":
-                let movie = row.section == "视频比对"
+            guard let topic = row.cleanupTopic else { continue }
+            if topic.compares {
+                let movie = topic == .video
                 let list = row.items.sorted { a,b in
                     let left = photos.photos[a.id]?.score ?? 0, right = photos.photos[b.id]?.score ?? 0
                     return left == right ? a.bytes > b.bytes : left > right
                 }
                 let simulated = demo && movie && row.ids == ["1","501"]
-                add(movie ? .video : .similar,CleanupEntry(items:list,tags:[movie ? "疑似重复视频" : "疑似编辑版本"],
+                add(topic,CleanupEntry(items:list,tags:[row.title],
                     reason:simulated ? "模拟转存视频 · 静态封面示例，需手动选择" : row.reason))
-            case "临时图片","画面质量","空间占用":
-                let topic:CleanupTopic = row.section == "临时图片" ? .temporary : row.section == "画面质量" ? .quality : .space
+            } else {
                 for item in row.items {
-                    let oldCode = row.title == "超过 90 天的临时截图" && index.entries[item.id]?.flags.contains("验证码") == true
-                    single(topic,item,row.title,row.reason,suggest:oldCode || row.title == "接近全黑或全白")
+                    single(topic,item,row.title,row.reason,suggest:row.suggestions.contains(item.id))
                 }
-            default: break
             }
         }
         for topic in CleanupTopic.allCases {
@@ -108,7 +101,9 @@ struct CleanupPlan {
                     continue
                 }
                 for item in entry.items {
-                    if let label = Self.protected(item,info:index.entries[item.id],demo:demo) {
+                    if confirmedVersions.contains(item.id) {
+                        protection[item.id] = "已确认版本"
+                    } else if let label = Self.protected(item,info:index.entries[item.id],demo:demo) {
                         protection[item.id] = label
                     }
                 }
@@ -125,15 +120,16 @@ struct CleanupPlan {
     private static func protected(_ item:Asset,info:MediaInsight?,demo:Bool) -> String? {
         if item.appleControlled { return "由 Apple 照片管理" }
         if item.favorite { return "已收藏" }
-        if item.project != nil { return "项目素材" }
+        if !item.projects.isEmpty { return "相册中的素材" }
         if info?.flags.contains("疑似重要文档") == true { return "疑似重要文档" }
         if item.needsReview { return "待核对" }
-        if item.onlyKnownCopy { return "仅一份已核实" }
+        let protection = item.copyProtection
+        if protection != .independent { return protection.rawValue }
         if item.kind == .live { return "实况照片" }
         if ["DNG","ARW","NEF","CR2","CR3","RAF","RW2","ORF"].contains(item.files.first?.ext ?? "") { return "RAW 原片" }
         if !item.locations.contains(where:{ location in
             !item.releasedIDs.contains(location.source.id) &&
-            (demo ? [.mac,.disk].contains(location.source.medium) : location.source.isManagedOriginals)
+            location.source.storesOriginals(inSample:demo)
         }) { return "非受管原件" }
         return nil
     }
@@ -148,6 +144,46 @@ struct CleanupPlan {
     }
 }
 
+// Keep navigation local to this filter. A deferred group is neither a
+// persistent dismissal nor a candidate for this round's batch action.
+struct CleanupRound {
+    private var focus:String?
+    private var deferred = Set<String>()
+    private(set) var finished = Set<String>()
+
+    func pending(_ rows:[CleanupEntry]) -> [CleanupEntry] {
+        rows.filter { !deferred.contains($0.id) }
+    }
+    func position(in pending:[CleanupEntry]) -> Int {
+        pending.firstIndex { $0.id == focus } ?? 0
+    }
+    mutating func move(_ offset:Int,in pending:[CleanupEntry]) {
+        let next = position(in:pending) + offset
+        if pending.indices.contains(next) { focus = pending[next].id }
+    }
+    mutating func advance(in pending:[CleanupEntry],later:Bool) {
+        guard !pending.isEmpty else { return }
+        let index = position(in:pending)
+        let id = pending[index].id
+        if later { deferred.insert(id) } else { finished.insert(id) }
+        focus = pending.count > 1 ? pending[(index+1) % pending.count].id : nil
+    }
+    mutating func resume() {
+        deferred.removeAll()
+        focus = nil
+    }
+    mutating func refresh(_ rows:[CleanupEntry]) {
+        let current = Set(rows.map(\.id))
+        deferred.formIntersection(current)
+        finished.subtract(current)
+        // Starring a photo can reorder the recommendations. Keep the same
+        // group visible unless it no longer matches the filter.
+        if focus.map(current.contains) != true {
+            focus = rows.first(where:{ !deferred.contains($0.id) })?.id
+        }
+    }
+}
+
 // Only explicit user actions add selections. Background analysis can remove
 // stale candidates, but it must never enlarge a pending deletion.
 struct CleanupSelection {
@@ -158,9 +194,16 @@ struct CleanupSelection {
         if let id = keepers[row.id], row.ids.contains(id) { return id }
         return row.keeper
     }
+    func recommendations(_ rows:[CleanupEntry]) -> Set<String> {
+        Set(rows.flatMap(\.candidates)).subtracting(rows.compactMap(keeper))
+    }
     mutating func recommend(_ rows:[CleanupEntry]) {
-        self = Self()
-        ids = Set(rows.flatMap(\.candidates))
+        manual.removeAll()
+        ids = recommendations(rows)
+    }
+    mutating func clear() {
+        ids.removeAll()
+        manual.removeAll()
     }
     mutating func keep(_ id:String,in row:CleanupEntry) {
         guard row.keeper != nil, row.ids.contains(id) else { return }
@@ -186,12 +229,24 @@ struct CleanupSelection {
         let keys = Set(rows.map(\.id))
         keepers = keepers.filter { keys.contains($0.key) }
     }
+
+    // A one-group decision never inherits checkmarks from a batch.
+    func keepingOne(in row:CleanupEntry) -> Self? {
+        guard let id = keeper(row), row.ids.contains(id), row.items.count > 1 else { return nil }
+        var result = Self()
+        result.keep(id,in:row)
+        for item in row.items where item.id != id {
+            guard !item.appleControlled, !keepers.values.contains(item.id) else { return nil }
+            result.toggle(item)
+        }
+        return result
+    }
 }
 
 extension Model {
     var cleanupPlan:CleanupPlan {
         CleanupPlan(items:visible,photos:photoIndex,index:insights,hidden:cat.current.ignoredCleanup ?? [:],
-                    demo:demo,category:category)
+                    demo:demo,confirmedVersions:relations.confirmed,category:category)
     }
     func setIgnored(_ ids:Set<String>,topic:CleanupTopic,ignored:Bool) {
         guard !busy, !importWorking, section == .smart, smartPage == .cleanup,
@@ -207,11 +262,29 @@ extension Model {
             note(ignored ? "已忽略，可在「已忽略」中恢复" : "已恢复清理建议")
         }
     }
-    func trashCleanup(_ selection:CleanupSelection,topic:CleanupTopic,filter:String?) {
+    func finishComparison(_ row:CleanupEntry,selection:CleanupSelection,topic:CleanupTopic,filter:String?) -> Bool {
+        guard topic.compares, let single = selection.keepingOne(in:row) else {
+            note("请保留由 Apple 照片管理或在其他组指定保留的素材")
+            return false
+        }
+        trashCleanup(single,topic:topic,filter:filter,comparison:row)
+        return single.ids.allSatisfy { cat.deleted[$0] != nil }
+    }
+    func trashCleanup(_ selection:CleanupSelection,topic:CleanupTopic,filter:String?,comparison:CleanupEntry? = nil) {
         guard !busy, !importWorking, section == .smart, smartPage == .cleanup, !previewing else { return }
         let plan = cleanupPlan
         let candidates = plan.rows(topic,filter:filter)
         let ids = selection.selected(candidates)
+        var keeping:String?
+        if let comparison {
+            guard let row = candidates.first(where:{ $0.id == comparison.id }),
+                  let keeper = row.items.first(where:{ $0.id == selection.keeper(row) }),
+                  ids == row.ids.subtracting([keeper.id]) else {
+                note("分组已更新，请重新核对保留项")
+                return
+            }
+            keeping = keeper.name
+        }
         guard !ids.isEmpty, ids == selection.ids else { note("清理建议已更新，请重新核对选择"); return }
         guard plan.preservesCopies(ids) else { note("请为每组相似素材至少保留一项"); return }
         let items = visible.filter { ids.contains($0.id) }
@@ -219,6 +292,15 @@ extension Model {
         let protected = Set(ids.compactMap { plan.protection[$0] }).sorted()
         let warning = protected.isEmpty ? "" : "本次手动选择含受保护素材（"+protected.joined(separator:"、")+"）。请再次核对。\n\n"
         let size = estimate.bytes == 0 ? "没有可估算的受管原件。" : "之后彻底删除预计可释放 "+sizeText(estimate.bytes)+"，以原件复核为准。"
-        mark(ids,restoring:false,cleanupDetail:warning+"本次不会释放空间。"+size+"\n\n")
+        mark(ids,restoring:false,cleanupDetail:warning+"本次不会释放空间。"+size+"\n\n",keeping:keeping) {
+            // Both image analysis and in-memory OCR can finish inside runModal
+            // without changing the catalog revision.
+            guard self.section == .smart, self.smartPage == .cleanup, !self.previewing else { return false }
+            let latest = self.cleanupPlan
+            if let comparison, !latest.rows(topic,filter:filter).contains(where:{ $0.id == comparison.id }) { return false }
+            return latest.preservesCopies(ids) &&
+                selection.selected(latest.rows(topic,filter:filter)) == ids &&
+                ids.allSatisfy { latest.protection[$0] == plan.protection[$0] }
+        }
     }
 }

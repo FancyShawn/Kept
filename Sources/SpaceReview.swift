@@ -13,7 +13,7 @@ struct SpaceReview:View {
         let bytes = years.reduce(0){ $0+$1.bytes }
         return VStack(alignment:.leading,spacing:10) {
             HStack {
-                Text("按拍摄年份").font(.headline)
+                Text("按拍摄年份").font(KeptUI.section)
                 Spacer()
                 if bytes > 0 {
                     Text("预计可释放 "+sizeText(bytes))
@@ -70,11 +70,11 @@ struct RetentionReview:View {
         } else {
             VStack(alignment:.leading,spacing:16) {
                 HStack {
-                    Text("原件保留情况").font(.title2.bold())
+                    Text("原件保留情况").font(KeptUI.title)
                     Spacer()
-                    Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
                 }
-                ScrollView { SpaceReview(m:m,showDetail:{ year = $0 }).buttonStyle(.plain) }
+                KeptScrollView { SpaceReview(m:m,showDetail:{ year = $0 }).buttonStyle(.plain) }
             }.padding(24).frame(width:718,height:440).background(Color.shelf).tint(.accentInk)
         }
     }
@@ -97,19 +97,15 @@ struct YearReviewDetails:View {
                             .frame(width:28,height:28).background(Color.surface,in:Circle())
                     }.help("返回年份列表").accessibilityLabel("返回年份列表")
                 }
-                Text(year.name+" · \(year.items.count) 项").font(.title2.bold())
+                Text(year.name+" · \(year.items.count) 项").font(KeptUI.title).monospacedDigit()
                 Spacer()
                 Button("在图库查看") { locate(year.id) }.buttonStyle(ActionStyle())
-                if m.demo && !year.candidates.isEmpty {
-                    Button("模拟释放 \(year.candidates.count) 项") { m.release(year.candidates) }
-                        .buttonStyle(ActionStyle(primary:true)).disabled(m.busy)
-                }
                 Button { dismiss() } label:{
-                    Image(systemName:"xmark.circle.fill").font(.system(size:19)).foregroundStyle(Color.muted)
-                }.keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
+                    Image(systemName:"xmark")
+                }.buttonStyle(IconActionStyle()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
             }
             Text(year.summary).foregroundStyle(year.bytes > 0 ? Color.accentInk : Color.muted)
-            ScrollView {
+            KeptScrollView(gutter:.panel) {
                 LazyVStack(spacing:0) {
                     ForEach(year.items) { asset in
                         let eligible = year.candidates.contains(asset.id)
@@ -119,14 +115,14 @@ struct YearReviewDetails:View {
                                 Image(systemName:asset.kind == .video ? "film" : asset.kind == .live ? "livephoto" : "photo")
                                     .frame(width:21).foregroundStyle(Color.muted)
                                 VStack(alignment:.leading,spacing:4) {
-                                    Text(asset.name).lineLimit(1).truncationMode(.middle)
+                                    Text(asset.name).lineLimit(1).truncationMode(.middle).help(asset.name)
                                     if year.expired || asset.dateDisputed || asset.retainedBy != nil {
                                         Text(note).font(.callout).foregroundStyle(eligible ? Color.accentInk : Color.muted)
                                             .lineLimit(2).help(note)
                                     }
                                 }
                                 Spacer()
-                                Text(sizeText(asset.bytes)).foregroundStyle(Color.muted)
+                                Text(sizeText(asset.bytes)).foregroundStyle(Color.muted).monospacedDigit()
                                 Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.accentInk)
                             }.padding(.vertical,9).contentShape(Rectangle())
                         }.help("在图库中定位")
@@ -135,8 +131,7 @@ struct YearReviewDetails:View {
                 }.padding(.horizontal,10)
             }.background(Color.surface,in:RoundedRectangle(cornerRadius:12))
             if year.bytes > 0 {
-                Label(m.demo ? "仅模拟释放，不会改动个人库。" : "空间为估算值，这里不会移动或删除文件。",
-                      systemImage:m.demo ? "play.circle" : "lock")
+                Label("空间为估算值，这里不会移动或删除文件。",systemImage:"lock")
                     .font(.callout).foregroundStyle(Color.muted)
             }
         }.padding(24).frame(width:718,height:440).background(Color.shelf)
@@ -145,7 +140,7 @@ struct YearReviewDetails:View {
 
     private func reason(_ asset:Asset,_ now:Int) -> String {
         if asset.appleControlled { return "原件由 Apple 照片管理" }
-        if let name = asset.retainedBy { return "项目保留 · "+name }
+        if let name = asset.retainedBy { return "相册保留 · "+name }
         if asset.year == 0 { return "待确认拍摄年份" }
         if asset.dateDisputed { return "日期有冲突，请先核对年份" }
         if !asset.expired(now) { return "按保留规则继续保留" }
@@ -160,12 +155,12 @@ struct YearReviewDetails:View {
         if !gaps.isEmpty {
             return gaps.map { group in
                 let names = m.cat.sources.filter { $0.groupID == group.id }.map(\.name).joined(separator:" + ")
-                return (names.isEmpty ? "备份" : names)+" · "+asset.status(group.id).label
+                return (group.customBackupName ?? (names.isEmpty ? "备份" : names))+" · "+asset.status(group.id).label
             }.joined(separator:"，")
         }
         if !asset.hasSeparateArchives() { return "还需核实两份独立的完整备份" }
         if asset.incomplete { return "副本组件不全，需复核" }
-        return "需复核原件与备份位置是否可用"
+        return "请核对日常存储和备份位置是否可用"
     }
 
     private func locate(_ year:Int,_ id:String? = nil) {
@@ -200,7 +195,7 @@ private struct ReviewYear:Identifiable {
     var name:String { id == 0 ? "年份待确认" : String(id)+" 年" }
     var summary:String {
         var parts = [String]()
-        if retained > 0 { parts.append("项目保留 \(retained) 项") }
+        if retained > 0 { parts.append("相册保留 \(retained) 项") }
         if !expired { parts.append(id == 0 || items.contains(where:\.dateDisputed) ? "待确认年份" : "保留中") }
         else if candidates.isEmpty { parts.append("暂无可释放项") }
         else { parts.append("\(candidates.count) 项预计可释放 "+sizeText(bytes)) }

@@ -15,7 +15,7 @@ struct GalleryDensity:Equatable {
         let automatic = max(1,Int((width+14)/216))
         let count = min(maximum,preferred > 0 ? preferred : automatic)
         columns = count
-        gap = width/CGFloat(count) < 146 ? 7 : 14
+        gap = width/CGFloat(count) < 146 ? 7 : 11
         tileWidth = max(1,(width-CGFloat(count-1)*gap)/CGFloat(count))
     }
 }

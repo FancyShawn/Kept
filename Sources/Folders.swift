@@ -116,15 +116,28 @@ struct WithdrawnDirectory:Codable {
     let library:UUID
     let index:Int
     var source:Source
+    struct Member:Codable {
+        let index:Int
+        var source:Source
+    }
+    var additional:[Member]?
+    var members:[Member] { [Member(index:index,source:source)] + (additional ?? []) }
+    mutating func updateSources(_ action:(inout Source)->Void) {
+        action(&source)
+        if var list = additional {
+            for i in list.indices { action(&list[i].source) }
+            additional = list
+        }
+    }
 }
 
 extension Model {
     // Maintenance is limited to existing user-selected locations. Kept's
     // managed volumes have a separate lifecycle in hot storage settings.
     var existingLocations:[Source] {
-        guard !demo else { return [] }
+        if demo { return cat.sources.filter { $0.inPlace == true } }
         return cat.sources.filter { source in
-            !source.isManagedOriginals && !source.path.isEmpty && (!cat.photoLibrary || !source.remote)
+            source.backupFolder != true && !source.isManagedOriginals && !source.path.isEmpty && (!cat.photoLibrary || !source.remote)
         }
     }
     private var withdrawn:WithdrawnDirectory? { cat.current.lastWithdrawal }
@@ -133,8 +146,11 @@ extension Model {
         return withdrawn.source
     }
     func disappearingAfterWithdrawal(_ id:String) -> Set<String> {
+        disappearingAfterWithdrawal(ids:[id])
+    }
+    func disappearingAfterWithdrawal(ids:Set<String>) -> Set<String> {
         var remaining = cat
-        remaining.sources.removeAll { $0.id == id }
+        remaining.sources.removeAll { ids.contains($0.id) }
         let known = Set(remaining.assets().map(\.id))
         return Set(all.filter { $0.deleted == nil && !known.contains($0.id) }.map(\.id))
     }
@@ -151,40 +167,86 @@ extension Model {
         try commit(next)
         previewRevision += 1
     }
-    func restoreDirectory() throws {
-        guard !busy, !importWorking, let withdrawn, var source = undoDirectory,
-              !cat.allSources.contains(where:{$0.id == source.id}), cat.group(source.groupID) != nil else {
-            throw CatalogError("原存储组或位置已变化，请在「存储管理」中核对。")
+    func withdrawBackup(_ group:GroupID,expected:Set<String>,library:UUID,revision:Int) throws {
+        let members = cat.sources.enumerated().compactMap { i,source in
+            source.groupID == group ? WithdrawnDirectory.Member(index:i,source:source) : nil
         }
-        if !demo {
-            if !source.path.isEmpty { try validateDirectory(source) }
-            source.connected = false
+        guard !busy, !importWorking, cat.photoLibrary, cat.current.id == library,
+              cat.current.revision == revision, let first = members.first,
+              cat.visibleBackups.contains(where:{ $0.id == group }),
+              Set(members.map { $0.source.id }) == expected else {
+            throw CatalogError("备份位置已变化，请重新确认。")
         }
         var next = cat
-        guard withdrawn.index >= 0, source.copies.allSatisfy({ !$0.files.isEmpty }) else { throw CatalogError("撤回记录无效。") }
-        next.sources.insert(source,at:min(next.sources.count,withdrawn.index))
+        next.sources.removeAll { expected.contains($0.id) }
+        next.libraries[next.activeIndex].lastWithdrawal = WithdrawnDirectory(
+            workspace:cat.workspaceID,library:library,index:first.index,source:first.source,
+            additional:members.count > 1 ? Array(members.dropFirst()) : nil)
+        try commit(next)
+        previewRevision += 1
+    }
+
+    func restoreDirectory() throws {
+        guard !busy, !importWorking, let withdrawn, let first = undoDirectory, cat.group(first.groupID) != nil else {
+            throw CatalogError("原存储组或位置已变化，请在「存储管理」中核对。")
+        }
+        var next = cat
+        for member in withdrawn.members {
+            var source = member.source
+            guard member.index >= 0, source.groupID == first.groupID, !source.isManagedOriginals,
+                  (withdrawn.additional == nil || (source.remote && !source.isApplePhotos)),
+                  !next.allSources.contains(where:{ $0.id == source.id }),
+                  source.copies.allSatisfy({ !$0.files.isEmpty }) else {
+                throw CatalogError("原存储组或位置已变化，无法恢复。")
+            }
+            if !demo {
+                if !source.path.isEmpty { try validateDirectory(source) }
+                source.connected = false
+            }
+            next.sources.insert(source,at:min(next.sources.count,member.index))
+        }
         next.libraries[next.activeIndex].lastWithdrawal = nil
         try next.validate()
         try commit(next)
         previewRevision += 1
     }
 
+    func refreshBackupMounts() {
+        backupMounts = demo ? nil : PreviewMounts()
+    }
+
     func refreshDisks(mounted path:String? = nil) {
-        guard !demo else { disks = []; return }
+        guard !demo else { disks = []; backupMounts = nil; return }
         let mounts = PreviewMounts()
+        if let path {
+            for source in cat.sources where MountedDisk.root(of:source.path) == path && grant(source)?.onMount == true {
+                nasMounts.removeValue(forKey:source.id)?.cancel()
+                if nasStatus[source.id] != nil { nasStatus[source.id] = nil }
+            }
+            scheduleBackups(\.onMount)
+        }
+        backupMounts = mounts
+        if let path, mounts.entries.contains(where:{ $0.root == path }),
+           cat.sources.contains(where:{ $0.maintainsFolders(in:cat) && DirectoryIdentity.contains(path,$0.path) }) {
+            scheduleFolderRefresh()
+            scheduleProjectRefresh()
+        }
         if let path, !mounts.entries.contains(where:{$0.local && $0.root == path}) { return }
         disks = MountedDisk.list(mounts)
         guard let path, let disk = disks.first(where:{$0.root == path}), let uuid = disk.uuid else { return }
         let matches = cat.sources.filter { !$0.remote && cat.diskID($0) == uuid && MountedDisk.root(of:$0.path) != nil }
         guard !matches.isEmpty else {
-            if cat.sources.contains(where:{ !$0.remote && MountedDisk.root(of:$0.path) == path }) {
+            if disks.filter({ $0.uuid == uuid }).count > 1 {
+                note("硬盘标识重复，请在「存储管理」核对")
+            } else if cat.sources.contains(where:{ !$0.remote && MountedDisk.root(of:$0.path) == path }) {
                 note("发现同名硬盘，请到「存储管理」核对")
-            }
+            } else { offerDisk(disk) }
             return
         }
         if disks.filter({ $0.uuid == uuid }).count > 1 {
             note("硬盘标识重复，请在「存储管理」核对")
         } else {
+            if matches.contains(where:{ $0.inPlace == true }) { offerDisk(disk) }
             note("已识别 \(disk.name)，可在「存储管理」查看")
         }
     }

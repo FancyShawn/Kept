@@ -11,15 +11,15 @@ struct NASCleanup {
 
     init(_ hash:String,sourceID:String,in cat:Catalog) throws {
         let failure = CatalogError("请在存储管理中对该 SMB 目录执行「完整校验」，再核对待清理文件。")
-        guard !cat.demo, cat.isMainLibrary, cat.current.suppressedIDs.contains(hash),
+        guard cat.isMainLibrary, cat.current.suppressedIDs.contains(hash),
               let location = cat.current.pendingCleanup?[hash]?.locations[sourceID],
               !location.apple, !location.missing, !location.uncertain, !location.paths.isEmpty,
               let source = cat.sources.first(where:{ $0.id == sourceID }),
               source.medium == .network, !source.isManagedOriginals, source.verifiedIndex,
-              source.path.hasPrefix("/"), !source.path.contains("\0"),
-              source.path.dropFirst().components(separatedBy:"/").allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+              cat.demo ? (source.connected && source.path.isEmpty) : source.path.hasPrefix("/"), !source.path.contains("\0"),
+              cat.demo || source.path.dropFirst().components(separatedBy:"/").allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
         else { throw failure }
-        try DeviceMetadata.checkPath(source.path)
+        if !cat.demo { try DeviceMetadata.checkPath(source.path) }
         let copies = source.copies.filter { $0.id == hash }
         let parts = copies.flatMap(\.files)
         let paths = Set(parts.map { $0.file.lowercased() })
@@ -32,7 +32,7 @@ struct NASCleanup {
             let path = part.file
             guard part.ext == (path as NSString).pathExtension.uppercased(),
                   Inventory.supported(path), part.ext == "XMP" || cat.current.suppressedIDs.contains(part.hash),
-                  part.scanStamp != nil || part.videoStamp != nil,
+                  cat.demo || part.scanStamp != nil || part.videoStamp != nil,
                   !path.contains("\0"), !DeviceMetadata.isReservedPath(path),
                   path.components(separatedBy:"/").allSatisfy({
                       !$0.isEmpty && !$0.hasPrefix(".") &&
@@ -47,7 +47,7 @@ struct NASCleanup {
     }
 
     func matches(_ value:Catalog) -> Bool {
-        guard value.workspaceID == catalog.workspaceID, value.current.id == catalog.current.id,
+        guard value.demo == catalog.demo, value.workspaceID == catalog.workspaceID, value.current.id == catalog.current.id,
               value.current.revision == catalog.current.revision,
               let other = try? Self(hash,sourceID:source.id,in:value) else { return false }
         return other.source.path == source.path && other.files == files
@@ -71,6 +71,7 @@ struct NASCleanup {
     }
 
     func openShare() throws -> (FileHandle,Destination) {
+        guard !catalog.demo else { throw CatalogError("演示库不能访问 SMB 共享。") }
         let fd = open(source.path,O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
         let failure = CatalogError("请挂载「\(source.name)」的原 SMB 共享，并确认有写入权限。")
         guard fd >= 0 else { throw failure }
@@ -155,6 +156,12 @@ extension Model {
         guard !busy, !importWorking, section == .trash, panel == nil, trashPlan == nil else { return }
         perform {
             let plan = try NASCleanup(hash,sourceID:sourceID,in:cat)
+            if demo {
+                guard confirmNASCleanup(plan,share:"模拟 NAS · 只更新演示记录"), plan.matches(cat) else { return }
+                try commit(plan.result())
+                note("已模拟删除 NAS 副本")
+                return
+            }
             purging = true
             progress = "正在检查 SMB 共享…"
             job = Task.detached(priority:.userInitiated) { [self] in
@@ -203,7 +210,7 @@ extension Model {
     private func confirmNASCleanup(_ plan:NASCleanup,share:String) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "删除「\(plan.source.name)」上的 \(plan.files.count) 个文件？"
+        alert.messageText = (demo ? "模拟" : "")+"删除「\(plan.source.name)」上的 \(plan.files.count) 个文件？"
         let paths = plan.files.map(\.file).joined(separator:"\n")
         alert.informativeText = "将逐个核对文件内容后删除。这可能是最后一份副本，无法通过在册或 Mac 废纸篓恢复。\n\n\(share)\n\(plan.source.path)\n\n\(paths)"
         alert.addButton(withTitle:"取消").keyEquivalent = "\r"

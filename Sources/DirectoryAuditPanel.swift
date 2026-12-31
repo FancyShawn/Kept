@@ -10,24 +10,24 @@ struct DirectoryAuditPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
-                Text("目录检查").font(.title2.bold())
-                Text(source.name).foregroundStyle(Color.muted)
+                Text("目录检查").font(KeptUI.title)
+                Text(source.name).foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle).help(source.name)
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
             }
             if let audit {
-                Text(audit.root+"　·　项目 / 项目名　或　年度 / 年份").font(.headline).textSelection(.enabled)
+                Text(audit.root+"　·　年度或相册目录").font(.headline).textSelection(.enabled)
                 HStack {
                     Text("已检查 \(audit.checked) 个文件")
-                    Text("待整理 \(audit.findings.count)").foregroundStyle(audit.findings.isEmpty ? Color.accentInk : Color.warn)
-                    Text("未判断 \(audit.unknown)").foregroundStyle(Color.muted)
+                    Text("待整理 \(audit.findings.count) 个").foregroundStyle(audit.findings.isEmpty ? Color.muted : Color.warn)
+                    Text("未判断 \(audit.unknown) 个").foregroundStyle(Color.muted)
                     Spacer()
-                    TextField("搜索年份、路径或原因",text:$search).frame(width:200)
+                    BackupInput("搜索年份、路径或原因",text:$search).frame(width:228)
                 }.monospacedDigit()
                 let rows = search.isEmpty ? audit.findings : audit.findings.filter {
                     ($0.reason+" "+$0.actual+" "+($0.suggested ?? "")).localizedCaseInsensitiveContains(search)
                 }
-                ScrollView {
+                KeptScrollView(gutter:.panel) {
                     LazyVStack(alignment:.leading,spacing:0) {
                         if rows.isEmpty {
                             Text(!search.isEmpty ? "没有符合筛选的记录" :
@@ -53,7 +53,7 @@ struct DirectoryAuditPanel:View {
                 }.frame(height:270).background(Color.plane,in:RoundedRectangle(cornerRadius:10))
                 Text("检查范围　"+source.uploadRoot+"  ·  "+(source.lastCheck?.formatted(date:.numeric,time:.shortened) ?? ""))
                     .lineLimit(1).truncationMode(.middle).help(source.uploadRoot)
-                Text("只检查已盘点范围。每项素材只归一个项目。清单结果请核实原片，勿直接删除或覆盖。手动整理后重新盘点。")
+                Text("只检查已盘点范围。按年月和相册归档位置核对。清单结果请核实原片，勿直接删除或覆盖。手动整理后重新盘点。")
                     .foregroundStyle(Color.muted).font(.callout).fixedSize(horizontal:false,vertical:true)
             } else { ProgressView("正在核对本机记录…").frame(maxWidth:.infinity,minHeight:320) }
         }.padding(22).frame(width:760).background(Color.shelf).tint(.accentInk)

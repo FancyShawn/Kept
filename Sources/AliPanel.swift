@@ -6,6 +6,7 @@ struct AliPanel:View {
     @ObservedObject var m:Model
     let source:Source
     let start:(InventoryRequest)->Void
+    var adding = false
     @State private var appID = ""
     @State private var stored = ""
     @State private var manual = false
@@ -70,21 +71,21 @@ struct AliPanel:View {
                 }.buttonStyle(.plain).foregroundStyle(Color.accentInk)
             }
             if manual {
-                SecureField("Access Token（仅本次使用）",text:$token)
+                BackupInput("Access Token（仅本次使用）",text:$token,secure:true,autofocus:true)
                 Text("仅限官方开放平台访问令牌。请勿填写密码、密钥或刷新令牌。")
                     .font(.callout).foregroundStyle(Color.muted)
             } else {
                 Text("需要已获准的阿里云盘开放平台应用。这里只填公开的 App ID，勿填账号、App Secret 或令牌。")
                     .font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
                 HStack {
-                    TextField("开放平台 App ID",text:$appID).textFieldStyle(.roundedBorder)
+                    BackupInput("开放平台 App ID",text:$appID,autofocus:stored.isEmpty)
                     if !stored.isEmpty && stored == cleanID {
                         Button("清除配置") {
                             do { try m.saveAliAppID(""); appID = ""; stored = ""; failure = "" }
                             catch { failure = error.localizedDescription }
-                        }
+                        }.buttonStyle(ActionStyle())
                     } else {
-                        Button("保存到本机") { save() }.disabled(cleanID.isEmpty)
+                        Button("保存到本机") { save() }.buttonStyle(ActionStyle()).disabled(cleanID.isEmpty)
                     }
                 }
                 HStack {
@@ -104,7 +105,6 @@ struct AliPanel:View {
                 Button(manual ? "验证令牌" : "生成授权二维码") { login() }
                     .buttonStyle(ActionStyle(primary:true))
                     .disabled(manual ? token.isEmpty : cleanID.isEmpty)
-                    .opacity((manual ? token.isEmpty : cleanID.isEmpty) ? 0.42 : 1)
             }
         }.padding(16).background(Color.plane,in:RoundedRectangle(cornerRadius:12))
     }
@@ -112,43 +112,41 @@ struct AliPanel:View {
     @ViewBuilder private func selection(_ connection:AliInventory.Connection) -> some View {
         HStack {
             Label(connection.account.name ?? "阿里云盘已授权",systemImage:"checkmark.circle.fill")
-                .foregroundStyle(Color.accentInk).lineLimit(1)
+                .foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle)
             Spacer()
-            Button("断开并换账号") { reset() }
+            Button("断开并换账号") { reset() }.buttonStyle(ActionStyle())
         }
-        Picker("盘点空间",selection:$drive) {
-            ForEach(AliInventory.Drive.allCases,id:\.self) { d in
-                Text(d.rawValue).tag(d).disabled(connection.account.driveID(d)?.isEmpty != false)
-            }
-        }.pickerStyle(.segmented).disabled(task != nil).onChange(of:drive) { _,_ in
+        ChoiceSegments("盘点空间",selection:$drive,showLabel:true,options:AliInventory.Drive.allCases.map { d in
+            Choice(d,d.rawValue,enabled:connection.account.driveID(d)?.isEmpty == false)
+        }).disabled(task != nil).onChange(of:drive) { _,_ in
             folder = ""; folders = nil; failure = ""
         }
         HStack {
-            TextField("目录路径，如 照片/归档（留空为整个空间）",text:Binding(get:{ folder },set:{ folder = $0; folders = nil; failure = "" }))
+            BackupInput("目录路径，如 照片/归档（留空为整个空间）",text:Binding(get:{ folder },set:{ folder = $0; folders = nil; failure = "" }))
                 .disabled(task != nil)
             if task != nil {
                 ProgressView().controlSize(.small)
-                Button("取消读取") { cancel() }
+                Button("取消读取") { cancel() }.buttonStyle(ActionStyle())
             } else {
-                Button("浏览目录") { browse(connection,folder) }
+                Button("浏览目录") { browse(connection,folder) }.buttonStyle(ActionStyle())
             }
         }
         if let folders {
             HStack {
                 Button("上一级") { browse(connection,folder.split(separator:"/").dropLast().joined(separator:"/")) }
                     .disabled(folder.split(separator:"/").isEmpty)
-                Text("/"+folder).lineLimit(1).truncationMode(.middle)
+                Text("/"+folder).lineLimit(1).truncationMode(.middle).help("/"+folder).textSelection(.enabled)
                 Spacer()
                 Text("\(folders.count) 个子目录").foregroundStyle(Color.muted)
             }
-            ScrollView {
+            KeptScrollView(gutter:.panel) {
                 LazyVStack(alignment:.leading,spacing:7) {
                     ForEach(folders,id:\.self) { name in
                         Button {
                             browse(connection,folder.isEmpty ? name : folder+"/"+name)
                         } label:{
                             HStack {
-                                Label(name,systemImage:"folder").lineLimit(1)
+                                Label(name,systemImage:"folder").lineLimit(1).truncationMode(.middle).help(name)
                                 Spacer()
                                 Image(systemName:"chevron.right").font(.caption)
                             }.contentShape(Rectangle())
@@ -160,7 +158,7 @@ struct AliPanel:View {
         HStack {
             Text("仅列出所选目录及子目录中的素材。").font(.callout).foregroundStyle(Color.muted)
             Spacer()
-            Button("开始只读盘点") { inventory(connection) }.buttonStyle(ActionStyle(primary:true)).disabled(task != nil)
+            Button(adding ? "使用此目录" : "开始只读盘点") { inventory(connection) }.buttonStyle(ActionStyle(primary:true)).disabled(task != nil)
         }
     }
 
@@ -240,7 +238,7 @@ struct AliPanel:View {
         do {
             let path = try AliInventory.normalized(folder)
             let changed = previous.map { $0.drive != drive || $0.folder != path } ?? (source.inventory != nil || !source.copies.isEmpty)
-            if path.isEmpty || changed {
+            if !adding && (path.isEmpty || changed) {
                 let target = path.isEmpty ? "整个\(drive.rawValue)" : "\(drive.rawValue) /\(path)"
                 guard m.confirm("盘点\(target)？","将遍历所有子目录，成功后会替换此位置上次的盘点结果。若要分别保留多个目录，请为每个目录添加一个位置。","开始盘点") else { return }
             }

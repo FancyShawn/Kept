@@ -12,6 +12,14 @@ extension Asset {
 enum LocalPreview {
     static func poster(_ hash:String,in cache:URL) -> URL { cache.appendingPathComponent(hash+".jpg") }
     static func movie(_ hash:String,in cache:URL) -> URL { cache.appendingPathComponent(hash+".mp4") }
+    static func clipURL(_ asset:Asset,in cache:URL) -> URL? {
+        guard let hash = asset.motionHash else { return nil }
+        if asset.sample {
+            // The exported copy uses the same silent sample as its original.
+            return Bundle.main.url(forResource:hash == "501" ? "1" : hash,withExtension:"mp4",subdirectory:"Samples")
+        }
+        return movie(hash,in:cache)
+    }
     static func present(_ url:URL) -> Bool {
         guard let info = try? URL(fileURLWithPath:url.path,isDirectory:false).resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]) else { return false }
         return info.isRegularFile == true && info.isSymbolicLink != true && (info.fileSize ?? 0) > 0
@@ -31,9 +39,7 @@ enum LocalPreview {
             frames.maximumSize = CGSize(width:640,height:640)
             let length = (try? await video.load(.duration).seconds) ?? 0
             if needPhoto {
-                let t = length.isFinite && length > 0 ? min(length*0.25,1.2) : 0
-                var cover = try? await frames.image(at:CMTime(seconds:t,preferredTimescale:600)).image
-                if cover == nil { cover = try? await frames.image(at:.zero).image }
+                let cover = await representativeFrame(frames,length:length)
                 if let cover { save(cover,to:still) }
             }
             if needMovie && length.isFinite && length > 0 && !Task.isCancelled {
@@ -48,6 +54,29 @@ enum LocalPreview {
             ] as CFDictionary) {
             save(image,to:still)
         }
+    }
+
+    // Avoid opening slates and near-black fades, keeping the first readable
+    // frame as a fallback for deliberately low-contrast material.
+    private static func representativeFrame(_ generator:AVAssetImageGenerator,length:Double) async -> CGImage? {
+        var fallback:CGImage?
+        let positions = length.isFinite && length > 0 ? [0.18,0.48,0.72,0.0] : [0.0]
+        for f in positions {
+            if Task.isCancelled { return nil }
+            let time = f == 0 ? CMTime.zero : CMTime(seconds:length*f,preferredTimescale:600)
+            guard let image = try? await generator.image(at:time).image else { continue }
+            if fallback == nil { fallback = image }
+            guard let ctx = CGContext(data:nil,width:16,height:16,bitsPerComponent:8,bytesPerRow:16,
+                                      space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
+                  let buffer = ctx.data else { return image }
+            ctx.interpolationQuality = .high
+            ctx.draw(image,in:CGRect(x:0,y:0,width:16,height:16))
+            let levels = UnsafeBufferPointer(start:buffer.assumingMemoryBound(to:UInt8.self),count:256)
+            if Int(levels.max()!) - Int(levels.min()!) > 30 && levels.filter({ $0 > 16 && $0 < 242 }).count > 48 {
+                return image
+            }
+        }
+        return fallback
     }
 
     private static func save(_ image:CGImage,to output:URL) {
@@ -90,6 +119,11 @@ enum LocalPreview {
         let tmp = output.deletingLastPathComponent().appendingPathComponent("."+UUID().uuidString+".mp4")
         defer { try? FileManager.default.removeItem(at:tmp) }
         let writer = try AVAssetWriter(outputURL:tmp,fileType:.mp4)
+        // The proxy runs at 8 fps, regardless of the original's duration.
+        let stamp = AVMutableMetadataItem()
+        stamp.identifier = .commonIdentifierDescription
+        stamp.value = (VideoStrip.durationKey + String(duration)) as NSString
+        writer.metadata = [stamp]
         let input = AVAssetWriterInput(mediaType:.video,outputSettings:[
             AVVideoCodecKey:AVVideoCodecType.h264, AVVideoWidthKey:w, AVVideoHeightKey:h,
             AVVideoCompressionPropertiesKey:[AVVideoAverageBitRateKey:275000,AVVideoMaxKeyFrameIntervalKey:8,AVVideoExpectedSourceFrameRateKey:8]
@@ -147,7 +181,7 @@ struct PreviewSummary {
         var needed = Set<String>()
         for item in assets where item.deleted == nil {
             if needed.insert(item.id+".jpg").inserted { result.total += 1 }
-            if let hash = item.motionHash, needed.insert(hash+".mp4").inserted { result.videos += 1 }
+            if !item.sample, let hash = item.motionHash, needed.insert(hash+".mp4").inserted { result.videos += 1 }
         }
         let keys:Set<URLResourceKey> = [.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey]
         let files = try FileManager.default.contentsOfDirectory(at:cache,includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles])
@@ -163,7 +197,7 @@ struct PreviewSummary {
         guard !needed.isEmpty else { return result }
         var bySource = [String:Set<String>]()
         for item in assets where item.deleted == nil {
-            for place in item.locations where !place.source.isApplePhotos && !place.source.path.isEmpty {
+            for place in item.locations where !item.sample && !place.source.isApplePhotos && !place.source.path.isEmpty {
                 if needed.contains(item.id+".jpg") { bySource[place.source.id,default:[]].insert(item.id+".jpg") }
                 if let hash = item.motionHash, needed.contains(hash+".mp4"), place.copy.files.contains(where:{ $0.hash == hash }) {
                     bySource[place.source.id,default:[]].insert(hash+".mp4")

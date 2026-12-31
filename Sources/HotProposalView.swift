@@ -19,7 +19,7 @@ struct HotProposalView:View {
     private var summary:String {
         if optimizing {
             let reserve = session.settings.reserveBytes
-            return "本机预留 "+sizeText(reserve)+" · 只在低于预留时转移较早的素材"
+            return "本机预留 "+capacityText(reserve)+" · 只在低于预留时转移较早的素材"
         }
         return proposal.actions+" · "+sizeText(proposal.bytes)+" · 来源文件保留在原处"
     }
@@ -28,14 +28,14 @@ struct HotProposalView:View {
         VStack(alignment:.leading,spacing:15) {
             HStack {
                 VStack(alignment:.leading,spacing:5) {
-                    Text(title).font(.system(size:23,weight:.bold))
+                    Text(title).font(KeptUI.title)
                     Text(summary).font(.callout).foregroundStyle(Color.muted)
                 }
                 Spacer()
                 Button(showingFiles ? "返回概览" : "文件明细") { showingFiles.toggle() }
                     .buttonStyle(ActionStyle())
             }
-            ScrollView {
+            KeptScrollView {
                 if showingFiles { files } else { overview }
             }.frame(maxWidth:.infinity,alignment:.leading)
             if !allocation.unplaced.isEmpty {
@@ -50,7 +50,7 @@ struct HotProposalView:View {
                 if optimizing, let onOptimize, allocation.moveCount > 0 {
                     Button("返回") { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
                     Spacer()
-                    Button("确认迁移",action:onOptimize).buttonStyle(ActionStyle(primary:true))
+                    Button("迁移 \(allocation.moveCount) 项原件",action:onOptimize).buttonStyle(ActionStyle(primary:true))
                         .disabled(!allocation.unplaced.isEmpty)
                 } else {
                     Spacer()
@@ -70,7 +70,7 @@ struct HotProposalView:View {
             }
             ForEach(session.targets,id:\.id) { target in capacity(target) }
             if let mac = session.mac, optimizing && mac.volume.room + allocation.moveBytes < 0 {
-                Text("仍缺 "+sizeText(-mac.volume.room-allocation.moveBytes)+" 预留空间。固定保留的项目、日期或组件待核对的素材不会迁移。").foregroundStyle(Color.warn)
+                Text("仍缺 "+sizeText(-mac.volume.room-allocation.moveBytes)+" 预留空间。固定保留的相册、日期或组件待核对的素材不会迁移。").foregroundStyle(Color.warn)
             }
             if !session.skipped.isEmpty {
                 Text("本次未使用 · "+session.skipped.joined(separator:"；")).foregroundStyle(Color.muted)
@@ -79,7 +79,7 @@ struct HotProposalView:View {
                 Text("有 \(proposal.reviews) 项由你手动选中，请确认日期和文件配对无误。").foregroundStyle(Color.warn)
             }
             if let project = session.plan.selectedProject {
-                Text("实际写入的素材将归入「"+project.name+"」，替换原项目归属。").foregroundStyle(Color.muted)
+                Text(project.storesOriginals ? "新原片存入「项目/"+project.name+"」。" : "加入「"+project.name+"」，不改变原片存放方式。").foregroundStyle(Color.muted)
             }
             Text("按完整素材分配。本机优先保留最近 \(session.settings.recentMonths) 个月的原件，移动硬盘预留 5%。实际可用空间将在写入前复核。")
                 .font(.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
@@ -93,18 +93,13 @@ struct HotProposalView:View {
         let delta = isMac ? -allocation.moveBytes : HotDistribution.bytes(moves)
         let volume = target.volume
         let after = max(0,volume.free-imported-delta)
-        let used = min(1,max(0,1-Double(after)/Double(max(1,volume.total))))
         return VStack(alignment:.leading,spacing:9) {
             HStack {
                 Label(target.source.displayName,systemImage:isMac ? MacModel.current.symbol : "externaldrive").fontWeight(.semibold)
                 Spacer()
-                Text("当前剩余 "+sizeText(volume.free)+" → 预计剩余 "+sizeText(after)).font(.caption).monospacedDigit()
+                Text("当前可用 "+capacityText(volume.free)).font(KeptUI.caption).monospacedDigit().foregroundStyle(Color.muted)
             }
-            GeometryReader { geo in
-                Capsule().fill(Color.track).overlay(alignment:.leading) {
-                    Capsule().fill(Color.accentInk.opacity(0.8)).frame(width:geo.size.width*used)
-                }
-            }.frame(height:5)
+            StorageCapacityMeter(total:volume.total,free:after,reserve:volume.reserve,estimate:true)
             HStack {
                 if delta != 0 { Text((isMac ? "迁出 " : proposal.movedYears(moves)+"从本机迁入 ")+sizeText(abs(delta))).foregroundStyle(Color.warn) }
                 let restored = added.filter { !$0.restores.isEmpty }.count
@@ -112,7 +107,7 @@ struct HotProposalView:View {
                 if imported > 0 { Text("本次写入 "+sizeText(imported)).foregroundStyle(Color.accentInk) }
                 if added.isEmpty && delta == 0 { Text("本次不写入") }
                 Spacer()
-                Text("预留 "+sizeText(volume.reserve))
+                Text("预留 "+capacityText(volume.reserve)+" · 预计还可存入 "+capacityText(after-volume.reserve)).monospacedDigit()
             }.font(.caption).foregroundStyle(Color.muted)
         }.padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:9))
     }

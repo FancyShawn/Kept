@@ -1,5 +1,36 @@
 import Foundation
 
+// Simulated mounts expose the same two kinds of evidence as a scanned directory.
+enum SampleCheck {
+    case contents
+    case listing(relative:Bool)
+
+    func read(_ source:Source,in catalog:Catalog) throws -> Source {
+        guard catalog.demo, source.connected, !source.isApplePhotos else {
+            throw CatalogError("请先接入模拟设备。")
+        }
+        var result = source
+        result.scanned = Date()
+        if !catalog.photoLibrary {
+            result.inventory = Inventory(date:result.scanned,origin:"模拟目录清单",
+                files:source.inventory?.files ?? [.init(path:"项目/说明.txt",size:512)],ordinaryFiles:true)
+        } else {
+            guard source.remote || source.backupFolder == true else { throw CatalogError("请选择模拟备份位置。") }
+            switch self {
+            case .contents: result.inventory = nil
+            case .listing(let relative):
+                let entries = source.copies.flatMap { $0.files.map { Inventory.Entry(path:$0.file,size:$0.size) } }
+                guard !entries.isEmpty || source.inventory != nil else { throw CatalogError("模拟目录为空，没有可核对的清单。") }
+                result.inventory = Inventory(date:result.scanned,origin:"模拟目录清单",
+                    files:entries.isEmpty ? source.inventory?.files ?? [] : entries,
+                    listingLibrary:relative ? catalog.current.name : nil)
+            }
+        }
+        try result.inventory?.validate()
+        return result
+    }
+}
+
 // A listing is a separate observation. It never creates an asset or a verified copy.
 struct Inventory:Codable {
     struct Entry:Codable {
@@ -129,7 +160,7 @@ enum BackupRecheck {
 extension Source {
     func recheckMode(in catalog:Catalog) -> BackupRecheck {
         if catalog.demo { return .example }
-        guard !isManagedOriginals, remote, !path.isEmpty,
+        guard !isManagedOriginals, remote || backupFolder == true, !path.isEmpty,
               inventory?.aliScope == nil,
               annualChecks?.keys.contains(where:{ activeManual($0) != nil }) != true else { return .chooseEvidence }
         if inventory?.origin == "目录清单" { return .directory }

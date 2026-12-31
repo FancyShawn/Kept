@@ -15,7 +15,7 @@ func exerciseAutomaticImport(_ root:URL) async throws {
         throw CatalogError("Recovery must be available before initial setup")
     }
     try model.saveManagedStorage(keeping:[],adding:[],recentMonths:6,reserveBytes:0,years:3)
-    guard model.settingsPages == [.storage,.previews,.maintenance] else {
+    guard model.settingsPages == [.storage,.previews,.automation,.usage,.maintenance,.updates,.help,.changes] else {
         throw CatalogError("Personal settings must include storage, previews and recovery")
     }
     guard model.cat.localStorageOnly, model.cat.sources.count == 1, model.cat.sources.first?.medium == .mac,

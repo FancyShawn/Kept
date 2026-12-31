@@ -67,24 +67,16 @@ struct ManualPlan {
         let size:Int64
         let hash:String
         let asset:String
-        // Keep the old fingerprint for unchanged plans and their receipts.
-        fileprivate struct ProjectField:Encodable {
-            let name:String?
-            func encode(to encoder:Encoder) throws {
-                var values = encoder.unkeyedContainer()
-                if let name { try values.encode(name) }
-            }
-        }
-        fileprivate let projects:ProjectField
-        var project:String? { projects.name }
+        var project:String? = nil
+        var month:String { (path as NSString).deletingLastPathComponent }
         var from:String { UploadLayout.join(root.isEmpty ? source : root,original) }
     }
     let year:Int
     let target:String
     let directory:String
     let relativeFolder:String?
-    let projectCount:Int
-    var needsWholePosition:Bool { projectCount > 0 || year == 0 }
+    let includesProjects:Bool
+    var needsWholePosition:Bool { year == 0 || includesProjects }
     var period:String { year == 0 ? ArchiveRule.undated : "\(year) 年" }
     let misplaced:[Row]
     let evidence:String?
@@ -122,10 +114,6 @@ struct ManualPlan {
         if run?.currentReceipt != nil { return 4 }
         return run?.observed == nil ? 2 : 3
     }
-    static func relative(_ file:String,year:Int) -> String {
-        let prefix = String(year)+"/"
-        return file.hasPrefix(prefix) ? String(file.dropFirst(prefix.count)) : file
-    }
     init(source:Source,group:StorageGroup,year:Int,now:Int,all:[Asset],rule:ArchiveRule? = nil,ambiguousKeys:Set<InventoryIndex.Key>? = nil) {
         self.year = year
         target = source.name
@@ -138,8 +126,10 @@ struct ManualPlan {
         let selected = all.filter { asset in
             asset.year == year && (group.applies(asset,now) || (asset.deleted != nil && asset.locations.contains { $0.source.id == source.id }))
         }
+        let mixed = selected.contains { $0.archiveProject != nil }
+        includesProjects = mixed
         for asset in selected {
-            let folder = rule.relativeDirectory(year,project:asset.project?.name)
+            let folder = rule.relativeDirectory(year,project:asset.archiveProject)
             if asset.deleted != nil {
                 for location in asset.locations {
                     for part in location.copy.files {
@@ -153,10 +143,6 @@ struct ManualPlan {
             if source.verifiedIndex &&
                 asset.locations.allSatisfy({ $0.source.id == source.id }) && !asset.locations.isEmpty { continue }
             count += 1
-            if let name = asset.project?.name, !ArchiveRule.usableProject(name) {
-                review.append(asset.name+" · 请先修改无法用于文件夹的项目名")
-                continue
-            }
             let required = asset.files.filter { group.requireXMP || $0.ext != "XMP" }
             // Never construct a Live Photo by mixing two incomplete copies.
             let choices = asset.locations.filter { loc in
@@ -180,15 +166,13 @@ struct ManualPlan {
                 let names = Set(choices.flatMap { $0.copy.files.filter { $0.hash == part.hash }.map { $0.name.lowercased() } })
                 expected.append(File(path:rule.proposal(part,asset:asset),source:chosen.source.name,
                                      sourceID:chosen.source.id,root:chosen.source.path,original:part.file,names:names.sorted(),
-                                     size:part.size,hash:part.hash,asset:asset.id,projects:.init(name:asset.project?.name)))
+                                     size:part.size,hash:part.hash,asset:asset.id,project:asset.archiveProject))
             }
         }
-        expected.sort { ($0.project ?? "",$0.path,$0.asset) < ($1.project ?? "",$1.path,$1.asset) }
-        projectCount = Set(expected.compactMap { $0.project == nil ? nil : $0.asset }).count
-        let folder = projectCount == 0 ? rule.relativeDirectory(year) : nil
+        expected.sort { ($0.path,$0.asset) < ($1.path,$1.asset) }
+        let folder = mixed ? nil : rule.relativeDirectory(year)
         relativeFolder = folder
-        let destinations = Set(expected.map { rule.directory(year,project:$0.project) })
-        directory = destinations.count > 1 ? rule.album : destinations.first ?? rule.directory(year)
+        directory = mixed ? rule.album : rule.directory(year)
         assets = count
         files = expected
         removed = deletions.sorted()
@@ -210,7 +194,7 @@ struct ManualPlan {
         stale = saved.map { $0.fingerprint != stamp || $0.receiptFolder != folder } ?? false
         superseded = saved.map { ($0.observed ?? $0.started) < (source.lastCheck ?? .distantPast) } ?? false
         run = saved
-        let receipt = stale || superseded ? nil : saved?.currentReceipt
+        let receipt = mixed || stale || superseded ? nil : saved?.currentReceipt
         let index = AnnualIndex(target:source,receipt:receipt,directory:folder ?? "",usePosition:source.activeManual(year) == nil)
         evidence = index?.caption
         let analysis = Self.compare(expected,rule:rule,year:year,index:index,review:review,
@@ -230,6 +214,24 @@ struct ManualPlan {
         }
         batches = grouped
         uploadBytes = uploads.reduce(0) { $0 + ($1.file?.size ?? 0) }
+    }
+
+    // Use the simulated backup's own copies, never the expected file list.
+    func sampleReceipt(from source:Source,in catalog:Catalog,recovered:Bool) throws -> Inventory {
+        guard catalog.demo, source.connected, source.remote else { throw CatalogError("请先接入模拟备份位置。") }
+        let ids = Set(catalog.assets().filter { $0.year == year }.map(\.id))
+        let directory = catalog.archiveRule(source).relativeDirectory(year)
+        let entries = source.copies.filter { ids.contains($0.id) }.flatMap { copy in
+            copy.files.compactMap { part -> Inventory.Entry? in
+                guard let directory else { return nil }
+                let prefix = directory.isEmpty ? "" : directory+"/"
+                guard part.file.hasPrefix(prefix) else { return nil }
+                return Inventory.Entry(path:String(part.file.dropFirst(prefix.count)),size:part.size,
+                                              sha256:recovered ? part.hash : nil) }
+        }
+        let receipt = Inventory(date:Date(),origin:recovered ? "模拟回读" : "模拟年度清单",files:entries)
+        try receipt.validate()
+        return receipt
     }
 
     // Only the current observation can influence status. A transfer declaration
@@ -255,7 +257,7 @@ struct ManualPlan {
             guard count >= 0, (bytes ?? 0) >= 0 else { throw CatalogError("请输入非负整数。") }
             value.totals = .init(count:count,bytes:bytes)
         case .receipt(let inventory):
-            guard !needsWholePosition else { throw CatalogError("单个年份清单无法核对项目或未知日期，请盘点整个资产库。") }
+            guard !needsWholePosition else { throw CatalogError("单个年份清单无法覆盖所有目录，请盘点整个位置。") }
             guard let relativeFolder else { throw CatalogError("当前盘点位置未包含标准年份目录。请先核对接入位置。") }
             value.receiptFolder = relativeFolder
             try inventory.validate()
@@ -270,7 +272,7 @@ struct ManualPlan {
     func report() -> Data {
         func safe(_ value:String) -> String { value.components(separatedBy:.controlCharacters).joined(separator:" ") }
         var lines = ["在册 · \(period)补传核对单","目标位置　\(safe(target))","新增目录　\(safe(directory))",
-                     "项目素材 \(projectCount) 项，按下方各文件的目标目录存放，每项只传一份。",
+                     "按核对单中的目录存放，每项只传一份。",
                      "依据　\(safe(evidence ?? "无有效清单，待核实"))","状态　\(status)",
                      "计划范围　\(assets) 项素材，\(files.count) 个文件，\(bytes) 字节",
                      evidence == nil ? "补传数量待核实" : "待补传　\(uploads.count) 个文件，\(uploadBytes) 字节",

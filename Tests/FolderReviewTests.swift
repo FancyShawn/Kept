@@ -1,5 +1,41 @@
 import Foundation
 
+@MainActor func exerciseInPlace(_ root:URL) async throws {
+    let fm = FileManager.default
+    let store = try Storage(root:root.appendingPathComponent("in-place-db"))
+    let model = try Model(store,sample:false,rememberSelection:false)
+    try model.saveManagedStorage(keeping:[],adding:[],recentMonths:6,reserveBytes:0,years:3)
+    let directory = root.appendingPathComponent("travel").resolvingSymlinksInPath()
+    let folder = directory.appendingPathComponent("day-one")
+    try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+    let original = folder.appendingPathComponent("original.jpg")
+    try fm.copyItem(at:URL(fileURLWithPath:"Samples/1.jpg"),to:original)
+    let bytes = try Data(contentsOf:original)
+    let draft = try model.referenceDraft(directory)
+    func inspect(_ source:Source) async throws -> FolderReview {
+        try await FolderReview.prepare(source,projects:[],catalog:model.cat,existing:model.all,
+                                       cache:store.cache,makePreviews:false) { _ in }
+    }
+    let first = try await inspect(draft)
+    precondition(first.total == 1 && first.previewBytes == 0 && model.all.isEmpty)
+    try model.confirmFolder(first)
+    let saved = first.source
+    precondition(!saved.isManagedOriginals && !model.cat.acceptsImport(saved) && !saved.maintainsFolders(in:model.cat))
+    let moved = directory.appendingPathComponent("moved.jpg")
+    try fm.moveItem(at:original,to:moved)
+    try fm.copyItem(at:URL(fileURLWithPath:"Samples/2.jpg"),to:original)
+    let second = try await inspect(saved)
+    precondition(second.added == 1 && second.matched == 1)
+    try model.confirmFolder(second)
+    model.go(.all,source:draft.id)
+    model.sourceFolder = "day-one"
+    precondition(model.visible.count == 1)
+    try model.withdrawDirectory(saved.id)
+    let preserved = try Data(contentsOf:moved)
+    precondition(preserved == bytes && fm.fileExists(atPath:original.path))
+    print("PASS · read-only enrollment, incremental reindex, directory filter, detach")
+}
+
 @MainActor
 func exerciseFolderReview(_ root:URL) async throws {
     let base = root.appendingPathComponent("enrollment")
@@ -51,7 +87,7 @@ func exerciseFolderReview(_ root:URL) async throws {
     let unknown = try ScannerEngine.digest(photos.appendingPathComponent(names[5]))
     model.openProject(nested.id)
     precondition(Set(model.visible.map(\.id)) == [nestedHash,keep])
-    precondition(model.all.first { $0.id == unassigned }?.project == nil)
+    precondition(model.all.first { $0.id == unassigned }?.projects.isEmpty == true)
     precondition(model.all.first { $0.id == nestedHash }?.year == 2020)
     model.go(.all)
     model.year = -1
@@ -76,7 +112,7 @@ func exerciseFolderReview(_ root:URL) async throws {
     print("PASS · nested project and year-only rules, unknown dates, prefix boundaries and excluded import paths")
 
     precondition(model.disappearingAfterWithdrawal(source.id).count == 4)
-    try model.assignProject(nil,to:[nestedHash,keep])
+    try model.assignProject(nested.id,to:[nestedHash,keep],removing:true)
     model = try Model(store,sample:false,defaults:defaults)
     let moved = base.appendingPathComponent("offline")
     try fm.moveItem(at:photos,to:moved)

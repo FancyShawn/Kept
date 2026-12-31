@@ -32,23 +32,34 @@ struct ImportPlan {
     let destination: Source
     let rows: [ImportRow]
     let selectedProject:MediaProject?
+    let projectBackup:ProjectBackup?
 
     // The rows here have already been classified against each actual destination.
-    init(input:Source,destination:Source,rows:[ImportRow],project:MediaProject?) {
+    init(input:Source,destination:Source,rows:[ImportRow],project:MediaProject?,projectBackup:ProjectBackup? = nil) {
+        self.projectBackup = projectBackup
         self.input = input
         self.destination = destination
         self.rows = rows
         selectedProject = project
     }
 
-    init(input: Source, destination: Source, library: Catalog,project:MediaProject? = nil) {
+    init(input: Source, destination: Source, library: Catalog,project:MediaProject? = nil,projectBackup:ProjectBackup? = nil) {
+        self.projectBackup = projectBackup
         self.input = input
         self.destination = destination
         selectedProject = project
-        var planner = Planner(target:destination,library:library,project:project)
+        var preview = library
+        if let projectBackup {
+            _ = try? preview.recoverProjects(projectBackup,matching:Set(input.copies.map(\.id)))
+        }
+        var planner = Planner(target:destination,library:preview,project:project)
         let skipped = (destination.folderRules ?? [:]).compactMap { $0.value == .skip ? $0.key.lowercased()+"/" : nil }
         let purged = library.current.suppressedIDs
         self.rows = planner.build(input.copies).map { original in
+            if let state = projectBackup?.payload.states?[original.incoming.id], state != .active {
+                let reason = state == .deleted ? "已删除" : state == .withdrawn ? "已撤回" : "已排除"
+                return ImportRow(incoming:original.incoming,kind:.removed,detail:"备份记录显示此原片"+reason)
+            }
             var row = original
             if row.allowed {
                 row.previouslyDeleted = row.incoming.files.contains { purged.contains($0.hash) }
@@ -76,8 +87,12 @@ struct ImportPlan {
 
     static func sample(_ library: Catalog, year: Int,project:MediaProject? = nil) -> ImportPlan? {
         guard let target = library.importLocations.first else { return nil }
+        return ImportPlan(input:sampleSource(library,year:year),destination:target,library:library,project:project)
+    }
+
+    static func sampleSource(_ library:Catalog,year:Int) -> Source {
         let originals = Catalog.example(year:year).assets()
-        var src = Source(name:"Apple 照片导出",groupID:target.groupID)
+        var src = Source(name:"Apple 照片导出",groupID:library.hotGroup?.id ?? .local)
         for n in [30,31] {
             let file = Component(ext:"HEIC",size:4_310_200,hash:String(n),file:"\(year)/旅行/IMG_\(9000+n).HEIC")
             src.copies.append(CopyInfo(day:"\(year)-11-02",place:"旅行",files:[file]))
@@ -102,17 +117,16 @@ struct ImportPlan {
                 src.copies.append(CopyInfo(day:item.day,place:item.place,files:item.files))
             }
         }
-        return ImportPlan(input:src,destination:target,library:library,project:project)
+        return src
     }
 }
 
 private struct Planner {
     let archive:ArchiveRule
     let selectedProject:MediaProject?
-    let knownProjects:[String:String]
-    let libraryEdits:[String:Date]
     let target:Source
-    let projects:[MediaProject]
+    let archived:[String:String]
+    let dates:[String:CaptureStamp]
     let years:[String:Int]
     let primary: [String:[CopyInfo]]
     let paths: [String:[CopyInfo]]
@@ -128,13 +142,12 @@ private struct Planner {
         self.target = target
         hidden = target.withdrawnFiles
         selectedProject = project
-        projects = library.projects
-        var knownProjects = [String:String]()
-        if !library.projects.isEmpty {
-            for asset in library.assets() { knownProjects[asset.id] = asset.project?.name }
+        var placements = [String:String]()
+        for project in library.projects {
+            for id in project.archiveIDs ?? [] { placements[id] = project.name }
         }
-        self.knownProjects = knownProjects
-        libraryEdits = library.current.projectEdits ?? [:]
+        archived = placements
+        dates = library.current.captureEdits ?? [:]
         years = library.current.yearOverrides ?? [:]
         primary = Dictionary(grouping:target.copies,by:\.id)
         paths = Dictionary(grouping:target.copies) { $0.files[0].stem.lowercased() }
@@ -240,7 +253,7 @@ private struct Planner {
             guard !parts.isEmpty else { return stop("目标已包含全部文件",.duplicate,copy) }
             guard !deleted.contains(copy.id) else { return stop("该目标已标记删除",.removed,copy) }
             if selectedProject?.excluded.contains(copy.id) == true {
-                return stop("已手动移出该项目，请先核对项目归属",.review,copy)
+                return stop("已手动移出该相册，请先核对相册归属",.review,copy)
             }
             guard !target.excludesFile(copy.primary), !parts.contains(where:{ target.excludesFile($0.file) }),
                   !hidden.contains(ImportFile(copy.files[0])) || parts.contains(where:{ $0.file == copy.primary }) else {
@@ -259,18 +272,16 @@ private struct Planner {
         if existing.count > 1 { return stop("目标有多个相同主文件，无法选择补齐位置") }
         let year = years[c.id] ?? Int(c.day.prefix(4)).flatMap { (1900...2200).contains($0) ? $0 : nil } ?? 0
         if selectedProject?.excluded.contains(c.id) == true {
-            return stop("已手动移出该项目，请先核对项目归属")
+            return stop("已手动移出该相册，请先核对相册归属")
         }
-        let filename = c.applePhoto == nil ? main.file : main.name
-        var project = selectedProject?.name ?? knownProjects[c.id]
-        if project == nil && libraryEdits[c.id] == nil {
-            let annual = UploadLayout.join(archive.relativeDirectory(year) ?? "",archive.suffix(filename))
-            if case .project(let id) = target.ruleForFile(annual) {
-                project = projects.first { $0.id == id && !$0.excluded.contains(c.id) }?.name
-            }
+        let selectedHome = selectedProject.flatMap { $0.storesOriginals ? $0.name : nil }
+        if let home = archived[c.id], let selectedHome, home != selectedHome {
+            return stop("原片已归入「"+home+"」，请先核对存放位置。")
         }
+        let project = selectedHome ?? archived[c.id]
         let folder = archive.relativeDirectory(year,project:project)
-        let intended = UploadLayout.join(folder ?? "",(archive.suffix(filename,project:project) as NSString).deletingPathExtension)
+        let suffix = project == nil ? ArchiveRule.suffix(main,day:dates[c.id]?.day ?? c.day,year:year) : main.name
+        let intended = UploadLayout.join(folder ?? "",(suffix as NSString).deletingPathExtension)
         var anchor = existing.first
         var nearby = paths[stem] ?? []
         if folder != nil, intended.lowercased() != stem {
@@ -335,7 +346,7 @@ private struct Planner {
         guard folder != nil else {
             return stop("标准目录不在目标内或名称不适用于文件夹，请核对目标根目录和名称。")
         }
-        let checkDate = project == nil && year > 0 && years[c.id] == nil && c.dateEvidence?.contains("待核对") == true
+        let checkDate = year > 0 && years[c.id] == nil && c.dateEvidence?.contains("待核对") == true
         let reviewReason = checkDate ? (manual ? "请核对拍摄年份及实况照片配对" : "拍摄日期有疑问，请核对归档年份") : "配对信息不齐，请逐项确认"
         manual = manual || checkDate
         var base = intended
@@ -351,7 +362,7 @@ private struct Planner {
         let knownElsewhere = c.applePhoto == nil && known.contains(c.id)
         let kind:ImportClass = manual ? .review : (knownElsewhere ? .replica : .fresh)
         let message = manual ? reviewReason : (knownElsewhere ? "可选择为目标增加副本" :
-            (counter > 1 ? "同名不同内容，已另取文件名" : (project.map { "归入项目「"+$0+"」" } ?? "归入年度相册")))
+            (counter > 1 ? "同名不同内容，已另取文件名" : (project.map { "归入相册「"+$0+"」" } ?? "归入年度相册")))
         return ImportRow(incoming:c,kind:kind,detail:message,writes:additions)
     }
 }

@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension ImportSection {
+    var isSkipped:Bool { id == .duplicates || id == .deleted || id == .skipped }
+}
+
 struct ImportSkippedRow:View {
     let section:ImportSection
     let demo:Bool
@@ -7,48 +11,43 @@ struct ImportSkippedRow:View {
     let cache:URL
     let inspect:(ImportDetailRequest)->Void
 
-    private let width:CGFloat = 66
-    private let height:CGFloat = 46
-    private let gap:CGFloat = 6
-
-    var body:some View {
-        HStack(spacing:12) {
-            HStack(spacing:8) {
-                Text(section.heading).font(.system(size:15,weight:.semibold))
-                Text("\(section.rows.count) 项").monospacedDigit().foregroundStyle(Color.muted)
-            }.fixedSize().frame(minWidth:114,alignment:.leading)
-            GeometryReader { geo in
-                let slots = max(3,Int((geo.size.width+gap)/(width+gap)))
-                let count = section.rows.count
-                let head = count > slots ? slots/2 : count
-                let tail = count > slots ? count-(slots-head-1) : count
-                HStack(spacing:gap) {
-                    ForEach(0..<head,id:\.self) { i in thumbnail(i) }
-                    if head < tail {
-                        Button { inspect(ImportDetailRequest(section:section,first:head)) } label: {
-                            Image(systemName:"ellipsis").font(.headline).foregroundStyle(Color.muted)
-                                .frame(width:width,height:height).contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("查看中间的 \(tail-head) 项")
-                        .help("查看中间的 \(tail-head) 项")
-                        ForEach(tail..<count,id:\.self) { i in thumbnail(i) }
-                    }
-                }
-            }.frame(height:height)
-            Text("自动跳过").font(.callout).foregroundStyle(Color.muted).fixedSize()
-        }.buttonStyle(.plain)
+    @State private var expanded = false
+    private var reason:String {
+        switch section.id {
+        case .duplicates: return "与库中或本批其他素材重复"
+        case .deleted: return "已移入回收站，可先在回收站恢复"
+        default:
+            let reasons = section.rows.map { row -> String in
+                row.allowed ? "未选择" : row.gridLabel ?? "无法导入"
+            }
+            return Set(reasons).sorted().joined(separator:"、")
+        }
     }
 
-    private func thumbnail(_ index:Int) -> some View {
-        let row = section.rows[index]
-        let name = row.incoming.files[0].name
-        let shape = RoundedRectangle(cornerRadius:5,style:.continuous)
-        return Button { inspect(ImportDetailRequest(section:section,first:index)) } label: {
-            ImportThumbnail(row:row,demo:demo,staged:staged,cache:cache)
-                .id(row.id).frame(width:width,height:height)
-                .clipShape(shape).overlay { shape.strokeBorder(Color.edge) }.contentShape(shape)
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Divider()
+            Button { expanded.toggle() } label:{
+                HStack(spacing:10) {
+                    Image(systemName:expanded ? "chevron.down" : "chevron.right")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted).frame(width:14)
+                    Text("已跳过 \(section.rows.count) 项").font(KeptUI.body.weight(.medium)).monospacedDigit()
+                    Text(reason).font(KeptUI.caption).foregroundStyle(section.id == .skipped ? Color.warn : Color.muted)
+                    Spacer()
+                }.frame(height:26).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded {
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:150),spacing:12)],spacing:12) {
+                    ForEach(section.rows) { row in
+                        ImportTile(row:row,selected:false,editing:false,demo:demo,staged:staged,cache:cache,
+                                   destination:nil,diskIndex:nil,toggle:{}) {
+                            if let index = section.rows.firstIndex(where:{ $0.id == row.id }) {
+                                inspect(ImportDetailRequest(section:section,first:index))
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .accessibilityLabel(name+"，"+section.heading+"，仅查看")
-        .help(name+" · "+row.explanation)
     }
 }

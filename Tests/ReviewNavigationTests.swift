@@ -17,7 +17,13 @@ func exerciseReviewNavigation(_ temp:URL) async throws {
         precondition(BackupGap(item,in:demo.group(.nas)!,year:model.current) == .missing)
     }
     model.recheck(demo.sources.first { $0.groupID == .nas }!) { _ in preconditionFailure("Demo requested real evidence") }
-    precondition(model.demo && model.job == nil && model.cat.current.revision == demo.current.revision)
+    let recorded = try model.store.load(true)
+    let checked = recorded?.sources.first { $0.groupID == .nas }
+    precondition(model.demo && model.job == nil && recorded?.current.revision == demo.current.revision + 1)
+    precondition(checked?.lastCheck == model.cat.sources.first(where:{ $0.groupID == .nas })?.lastCheck)
+    precondition(checked?.copies.map(\.id) == demo.sources.first(where:{ $0.groupID == .nas })?.copies.map(\.id))
+    let personal = try model.store.load(false)
+    precondition(personal == nil)
     for group in demo.groups where group.medium == .network || group.medium == .cloud {
         let counts = GroupCoverage(group,assets:model.all,year:model.current)
         model.go(.needs)

@@ -11,6 +11,8 @@ struct SmartCollection:Identifiable {
     let reason:String
     let items:[Asset]
     var point:CapturePoint?
+    var cleanupTopic:CleanupTopic?
+    var suggestions = Set<String>()
     var ids:Set<String> { Set(items.map(\.id)) }
     var bytes:Int64 { items.reduce(0) { $0+$1.bytes } }
 }
@@ -24,25 +26,64 @@ struct SmartScope {
     let id = UUID()
 }
 
+// Location roles describe where to store files. Protection describes the
+// evidence for this particular item, including items outside the daily range.
+enum CopyProtection:String {
+    case unverified = "完整性待核对"
+    case single = "仅存一份"
+    case oneVerified = "仅核实一份"
+    case shared = "未确认独立备份"
+    case independent = "已有独立备份"
+}
+
 extension Asset {
-    var onlyKnownCopy:Bool {
-        let complete = locations.filter { location in
+    var onlyKnownCopy:Bool { copyProtection != .independent }
+
+    var verifiedLocations:[Location] {
+        guard !conflict else { return [] }
+        return locations.filter { location in
             !releasedIDs.contains(location.source.id) && location.source.verifiedIndex &&
-            location.copy.missingLivePart == nil && files.allSatisfy { file in
-                location.copy.files.contains { $0.hash == file.hash }
-            }
-        }
-        guard let first = complete.first else { return true }
-        return !complete.dropFirst().contains {
-            let source = $0.source
-            guard source.id != first.source.id, !source.sharesBackupStorage(with:first.source) else { return false }
-            if let a = source.deviceID, let b = first.source.deviceID { return a != b }
-            if let a = source.diskUUID, let b = first.source.diskUUID { return a != b }
-            let physical:Set<Medium> = [.mac,.disk,.cloud,.network]
-            guard let a = source.medium, let b = first.source.medium else { return false }
-            return a != b && physical.contains(a) && physical.contains(b)
+            location.source.activeManual(year) == nil && location.copy.missingLivePart == nil &&
+            files.allSatisfy { file in location.copy.files.contains { $0.hash == file.hash } }
         }
     }
+
+    var copyProtection:CopyProtection { protection(of:verifiedLocations) }
+
+    func protection(of complete:[Location]) -> CopyProtection {
+        guard !complete.isEmpty else { return .unverified }
+        if complete.count == 1 {
+            let pending = !inventoryHits.isEmpty || !unchecked.isEmpty || locations.contains {
+                !releasedIDs.contains($0.source.id) && ($0.source.isApplePhotos || $0.source.activeManual(year) != nil)
+            }
+            return pending ? .oneVerified : .single
+        }
+        for (i,location) in complete.enumerated() {
+            let source = location.source
+            if complete.prefix(i).contains(where:{ other in
+                let peer = other.source
+                guard source.id != peer.id, !source.sharesBackupStorage(with:peer) else { return false }
+                // Two destinations sharing one backup plan provide one copy.
+                if (source.remote || source.backupFolder == true) && (peer.remote || peer.backupFolder == true) && source.groupID == peer.groupID { return false }
+                if source.medium == .mac && peer.medium == .mac { return false }
+                let aVolume = source.diskUUID ?? location.device?.volumeID
+                let bVolume = peer.diskUUID ?? other.device?.volumeID
+                if let a = aVolume, let b = bVolume, a.lowercased() == b.lowercased() { return false }
+                if let a = location.device?.id, a == other.device?.id { return false }
+                // Two folders on the start-up disk don't become independent
+                // because one was labelled NAS or cloud in the backup editor.
+                if !sample && source.path.hasPrefix("/") && peer.path.hasPrefix("/") &&
+                    MountedDisk.root(of:source.path) == nil && MountedDisk.root(of:peer.path) == nil { return false }
+                if let a = source.deviceID, let b = peer.deviceID { return a != b }
+                if let a = aVolume, let b = bVolume, !a.isEmpty && !b.isEmpty { return true }
+                let physical:Set<Medium> = [.mac,.disk,.cloud,.network]
+                guard let a = source.medium, let b = peer.medium else { return false }
+                return a != b && physical.contains(a) && physical.contains(b)
+            }) { return .independent }
+        }
+        return .shared
+    }
+
     var chatImage:Bool {
         guard kind == .photo else { return false }
         let n = stem.lowercased()
@@ -79,23 +120,36 @@ struct SmartCollections {
         }
         let media = active.filter { $0.kind != .video && category($0) == .ordinary }
         if page == .cleanup {
+            // Keep eligibility independent of the wording shown in a filter.
+            func cleanup(_ topic:CleanupTopic,_ title:String,_ reason:String,_ items:[Asset],suggestions:Set<String> = []) {
+                guard !items.isEmpty else { return }
+                rows.append(SmartCollection(section:topic.title,title:title,reason:reason,items:items,
+                                            cleanupTopic:topic,suggestions:suggestions))
+            }
+            func compare(_ sets:[[String]],_ topic:CleanupTopic,_ title:String,_ reason:String) {
+                for ids in sets {
+                    let items = ids.compactMap { byID[$0] }
+                    if items.count > 1 { cleanup(topic,title,reason,items) }
+                }
+            }
             let images = active.filter { $0.kind == .photo }
             let flags = ["验证码","取件取餐","支付记录","订单物流","商品页面","二维码"]
             let cutoff = cal.date(byAdding:.day,value:-90,to:now) ?? now
             let temporary = images.filter { item in
-                guard !item.favorite, item.project == nil, category(item) == .screenshot,
+                guard !item.favorite, item.projects.isEmpty, category(item) == .screenshot,
                       let date = Self.calendarDay(item.day), date < cutoff,
                       let info = index.entries[item.id] else { return false }
                 return !Set(flags).isDisjoint(with:info.flags) && !info.flags.contains("疑似重要文档")
             }
-            add("临时图片","超过 90 天的临时截图","按日期和文字推测，排除收藏、项目及识别出的重要文档",temporary)
+            cleanup(.temporary,"超过 90 天的临时截图","按日期和文字推测，排除收藏、相册及识别出的重要文档",temporary,
+                    suggestions:Set(temporary.filter { (index.entries[$0.id]?.flags ?? []) == ["验证码"] }.map(\.id)))
             for flag in flags {
-                add("临时图片",flag,"根据预览或原片识别，请核对用途和有效期",images.filter { index.entries[$0.id]?.flags.contains(flag) == true })
+                cleanup(.temporary,flag,"根据预览或原片识别，请核对用途和有效期",images.filter { index.entries[$0.id]?.flags.contains(flag) == true })
             }
-            add("临时图片","聊天图片","文件名或目录含聊天应用标记",images.filter(\.chatImage))
+            cleanup(.temporary,"聊天图片","文件名或目录含聊天应用标记",images.filter(\.chatImage))
             var dark = [Asset](), blur = [Asset](), flat = [Asset](), exposure = [Asset]()
             let quality = media.filter { item in
-                guard !item.favorite, item.project == nil,
+                guard !item.favorite, item.projects.isEmpty,
                       index.entries[item.id]?.flags.contains("疑似重要文档") != true else { return false }
                 return !["星空","夜景","月亮","日出日落"].contains { tag in photos.photos[item.id]?.tags.contains(tag) == true }
             }
@@ -106,32 +160,32 @@ struct SmartCollections {
                 else if info.clipping >= 43 { exposure.append(item) }
                 else if info.sharpness <= 4 { blur.append(item) }
             }
-            add("画面质量","接近全黑或全白","预览亮度几乎全部集中在极暗或极亮区域",dark)
-            add("画面质量","疑似误拍或遮挡","整体亮度变化很小，也可能是纯色构图",flat)
-            add("画面质量","曝光异常","预览中至少 43% 的像素接近黑色或白色",exposure)
-            add("画面质量","疑似模糊","边缘细节很少，请放大原片确认",blur)
-            add("画面质量","疑似闭眼","按眼部轮廓估算，侧脸和眯眼可能误判",quality.filter { index.entries[$0.id]?.closedEyes == true })
+            cleanup(.quality,"接近全黑或全白","预览亮度几乎全部集中在极暗或极亮区域",dark,suggestions:Set(dark.map(\.id)))
+            cleanup(.quality,"疑似误拍或遮挡","整体亮度变化很小，也可能是纯色构图",flat)
+            cleanup(.quality,"曝光异常","预览中至少 43% 的像素接近黑色或白色",exposure)
+            cleanup(.quality,"疑似模糊","边缘细节很少，请放大原片确认",blur)
+            cleanup(.quality,"疑似闭眼","按眼部轮廓估算，侧脸和眯眼可能误判",quality.filter { index.entries[$0.id]?.closedEyes == true })
             let similar = Dictionary(uniqueKeysWithValues:photos.groups.enumerated().flatMap { n,group in group.map { ($0,n) } })
             let edited = index.versions.filter { ids in
                 let known = ids.compactMap { similar[$0] }
                 return known.count != ids.count || Set(known).count != 1
             }
-            groups(edited,"相近版本","疑似编辑版本","画面特征接近，可能有裁剪、滤镜或水印差异")
-            groups(index.movies,"视频比对","疑似重复视频","时长接近且至少四个采样画面相似，未比较音轨")
+            compare(edited,.similar,"疑似编辑版本","画面特征接近，可能有裁剪、滤镜或水印差异")
+            compare(index.movies,.video,"疑似重复视频","时长接近且至少四个采样画面相似，未比较音轨")
             let large = active.filter { $0.bytes >= 100_000_000 }.sorted { $0.bytes > $1.bytes }
-            add("空间占用","大文件","单项至少 100 MB，按体积从大到小排列",large)
-            add("空间占用","长视频","视频时长超过 5 分钟",active.filter { (index.entries[$0.id]?.duration ?? 0) >= 300 })
-            add("空间占用","屏幕录制","按录屏文件名识别",active.filter {
+            cleanup(.space,"大文件","单项至少 100 MB，按体积从大到小排列",large)
+            cleanup(.space,"长视频","视频时长超过 5 分钟",active.filter { (index.entries[$0.id]?.duration ?? 0) >= 300 })
+            cleanup(.space,"屏幕录制","按录屏文件名识别",active.filter {
                 let name = $0.stem.lowercased()
                 return $0.kind == .video && ["录屏","屏幕录制","screenrecord","screen recording","rpreplay"].contains(where:name.contains)
             })
-            add("空间占用","实况照片","包含静态照片和动态视频，删除将同时影响配套文件",active.filter { $0.kind == .live }.sorted { $0.bytes > $1.bytes })
+            cleanup(.space,"实况照片","包含静态照片和动态视频，删除将同时影响配套文件",active.filter { $0.kind == .live }.sorted { $0.bytes > $1.bytes })
             let pairs = Dictionary(grouping:media,by:{ $0.day+"|"+$0.stem.lowercased() })
             let raw = pairs.values.filter { assets in
                 let types = Set(assets.flatMap { $0.files.map(\.ext) })
                 return !types.isDisjoint(with:["DNG","ARW","NEF","CR2","CR3","RAF","RW2","ORF"]) && !types.isDisjoint(with:["JPG","JPEG","HEIC","HEIF"])
             }.flatMap { $0 }.sorted { $0.name < $1.name }
-            add("空间占用","RAW 与成片","同一天且同名的不同格式，原始数据和成片用途不同",raw)
+            cleanup(.space,"RAW 与成片","同一天且同名的不同格式，原始数据和成片用途不同",raw)
             return
         }
         let dated = media.filter { !$0.dateDisputed && $0.year > 0 && $0.day.count == 10 }
@@ -177,9 +231,12 @@ struct SmartCollections {
                   travel.contains(where:{ (index.entries[$0.id]?.point?.km(to:origin) ?? 0) > 40 }) else { return }
             add("旅行线索",start.day+" 至 "+end.day,"连续拍摄日内，拍摄点相距超过 40 公里",travel)
         }
+        func captureHour(_ a:Asset) -> Int? {
+            a.captureClock.flatMap { Int($0.prefix(2)) } ?? index.entries[a.id]?.hour
+        }
         for day in days.keys.sorted() {
             guard let date = Self.calendarDay(day) else { continue }
-            let list = days[day]!.sorted { (index.entries[$0.id]?.hour ?? -1,$0.id) < (index.entries[$1.id]?.hour ?? -1,$1.id) }
+            let list = days[day]!.sorted { (captureHour($0) ?? -1,$0.id) < (captureHour($1) ?? -1,$1.id) }
             let gps = list.filter { index.entries[$0.id]?.point != nil }
             if let previous, cal.dateComponents([.day],from:previous,to:date).day != 1 { trip() }
             if !gps.isEmpty { travel += gps; previous = date }
@@ -187,7 +244,7 @@ struct SmartCollections {
             for item in list {
                 if let last = events.last?.last {
                     let a = index.entries[last.id], b = index.entries[item.id]
-                    let hours = (b?.hour ?? 0)-(a?.hour ?? b?.hour ?? 0)
+                    let hours = (captureHour(item) ?? 0)-(captureHour(last) ?? captureHour(item) ?? 0)
                     let km = a?.point.flatMap { old in b?.point.map { old.km(to:$0) } } ?? 0
                     if hours <= 4 && km <= 25 { events[events.count-1].append(item); continue }
                 }
@@ -197,7 +254,7 @@ struct SmartCollections {
                 let tags = event.flatMap { photos.photos[$0.id]?.tags ?? [] }
                 let top = Dictionary(grouping:tags,by:{ $0 }).map { ($0.key,$0.value.count) }.sorted { ($0.1,$0.0) > ($1.1,$1.0) }.first
                 let tag = (top?.1 ?? 0) >= 2 ? " · "+top!.0 : ""
-                add("拍摄事件",day+tag,"按同日拍摄、可用时间与位置归组，可建为项目",event)
+                add("拍摄事件",day+tag,"按同日拍摄、可用时间与位置归组，可建为相册",event)
             }
         }
         trip()
@@ -210,7 +267,7 @@ extension Model {
             $0.operation == operation && !$0.withdrawn
         }.flatMap { $0.files.map(\.hash) } })
         guard ids.count >= 3 else { return nil }
-        let batch = all.filter { ids.contains($0.id) && $0.project == nil && $0.deleted == nil }
+        let batch = all.filter { ids.contains($0.id) && $0.deleted == nil }
         let rows = SmartCollections(items:batch,photos:photoIndex,index:insights,page:.discover,category:category).rows
         return rows.filter { $0.section == "拍摄事件" || $0.section == "旅行线索" }.max { $0.items.count < $1.items.count }
     }
@@ -225,11 +282,20 @@ extension Model {
             guard (2...6).contains(suffix.count), let n = Int(String(suffix.reversed())) else { return nil }
             return (String(stem.dropLast(suffix.count)),n)
         }
-        guard let (prefix,n) = number(location.copy.primary) else { return nil }
+        func sequence(_ location:Location) -> String {
+            let copy = location.copy
+            guard let folder = copy.captureFolder else { return location.source.id+"/"+copy.primary }
+            return folder+"/"+copy.files[0].name
+        }
+        guard let (prefix,n) = number(sequence(location)) else { return nil }
         var lower:(Int,Int)?, upper:(Int,Int)?
         for candidate in all where candidate.deleted == nil && candidate.year > 0 && !candidate.dateDisputed {
-            guard let copy = candidate.locations.first(where:{ $0.source.id == location.source.id }),
-                  let (p,k) = number(copy.copy.primary), p == prefix, abs(k-n) <= 20 else { continue }
+            let matching = candidate.locations.first { other in
+                if let name = location.copy.captureFolder { return other.copy.captureFolder == name }
+                return other.source.id == location.source.id
+            }
+            guard let copy = matching,
+                  let (p,k) = number(sequence(copy)), p == prefix, abs(k-n) <= 20 else { continue }
             if k < n && k > (lower?.0 ?? -1) { lower = (k,candidate.year) }
             if k > n && k < (upper?.0 ?? Int.max) { upper = (k,candidate.year) }
         }

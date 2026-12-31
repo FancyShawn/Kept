@@ -4,114 +4,235 @@ struct StorageInsightView:View {
     @ObservedObject var m:Model
     @Environment(\.dismiss) private var dismiss
     @State private var automatic = false
-    @State private var oldID = ""
-    @State private var newID = ""
 
-    private func files(_ title:String,_ list:[String]) -> some View {
-        DisclosureGroup {
-            LazyVStack(alignment:.leading,spacing:8) {
-                ForEach(list.indices,id:\.self) { i in
-                    Text(list[i]).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                    if i+1 < list.count { Divider() }
-                }
-            }.padding(10)
-        } label:{ HStack { Text(title); Spacer(); Text("\(list.count)").monospacedDigit() } }
-            .padding(12).background(Color.surface,in:RoundedRectangle(cornerRadius:10))
+    enum Page:String,CaseIterable {
+        case risks = "待处理", space = "空间建议", verify = "原件校验"
     }
-    private func link(_ row:SmartCollection) -> some View {
-        Button {
-            dismiss()
-            m.showCollection(row,storage:true)
-        } label:{
-            HStack {
-                VStack(alignment:.leading,spacing:5) {
-                    Text(row.title).fontWeight(.semibold)
-                    Text(row.reason).font(.caption).foregroundStyle(Color.muted)
-                }
-                Spacer()
-                Text("\(row.items.count) 项 · "+sizeText(row.bytes)).monospacedDigit().foregroundStyle(Color.muted)
-                Image(systemName:"chevron.right").font(.caption)
-            }.padding(13).background(Color.surface,in:RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-    }
+    @State private var page = Page.risks
+
     var body:some View {
-        let report = StorageInsights(m.cat,items:m.all)
-        VStack(alignment:.leading,spacing:14) {
+        VStack(alignment:.leading,spacing:16) {
             HStack {
-                Text("存储检查").font(.title2.bold())
+                Text("存储检查").font(KeptUI.title)
                 Spacer()
+                if m.auditRunning && page != .verify {
+                    ProgressView().controlSize(.small)
+                    Button("正在校验原件") { page = .verify }.buttonStyle(.plain).foregroundStyle(Color.accentInk)
+                }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
-            }
-            ScrollView {
-                VStack(alignment:.leading,spacing:12) {
-                    Text("按最近一次索引核对。离线记录可能已过期，查看报告不会访问 NAS 或云盘。")
-                        .foregroundStyle(Color.muted)
-                    ForEach(report.categories) { row in link(row) }
-                    if !report.stale.isEmpty { files("超过 90 天未核对或尚未盘点",report.stale) }
-                    if !report.sameLocation.isEmpty { files("同一位置有多份相同文件",report.sameLocation) }
-                    if !report.sidecars.isEmpty { files("清单中缺少同名照片的 XMP",report.sidecars) }
-                    if !report.residuals.isEmpty {
-                        files("外部位置仍匹配删除指纹",report.residuals)
-                        Text("包括已确认保留的副本。这里只列出索引中的路径，不重新创建已处理的提醒。")
-                            .font(.callout).foregroundStyle(Color.muted)
-                    }
-                    if !m.demo {
-                        Divider().padding(.vertical,4)
-                        HStack {
-                            Text("校验受管理的原件").font(.headline)
-                            Spacer()
-                            if m.auditRunning {
-                                ProgressView().controlSize(.small)
-                                Button("停止") { m.auditJob?.cancel() }.buttonStyle(ActionStyle())
-                            } else {
-                                Button("立即检查") { m.startAudit(sample:false) }.buttonStyle(ActionStyle(primary:true))
-                                    .disabled(m.busy || m.importWorking)
-                            }
+            }.frame(height:34)
+            ChoiceSegments("检查任务",selection:$page,options:Page.allCases.map { Choice($0,$0.rawValue) })
+                .frame(height:KeptUI.controlHeight)
+            KeptScrollView {
+                VStack(alignment:.leading,spacing:16) {
+                    switch page {
+                    case .risks, .space:
+                        let safety = m.storageSafety
+                        let report = StorageInsights(m.cat,items:m.all,safety:safety)
+                        // StorageInsights emits the safety collection first, only
+                        // when there are risks. Keep its original gallery scope.
+                        if page == .risks {
+                            risks(report,safety:safety)
+                        } else {
+                            space(Array(report.categories.dropFirst(safety.count > 0 ? 1 : 0)))
                         }
-                        Text("手动检查会读取 Mac 和已接入移动硬盘的在册原件，比对 SHA-256，可能耗时较长。不会修改文件。")
-                            .font(.callout).foregroundStyle(Color.muted)
-                        Toggle("在册运行期间，每天轮流抽查最多 20 个 Mac 本机原件",isOn:$automatic)
-                            .toggleStyle(.checkbox).onChange(of:automatic) { _,on in
-                                m.defaults.set(on,forKey:m.auditKey)
-                                if on { m.checkAuditSchedule() }
-                            }
-                        if let audit = m.auditReport {
-                            Text((audit.sample ? "抽查" : "手动检查")+" · "+audit.date.formatted(date:.abbreviated,time:.shortened)+" · 检查 \(audit.checked) 个文件，跳过 \(audit.skipped) 个")
-                                .font(.callout)
-                            if !audit.issues.isEmpty { files("内容不一致、缺失或读取失败",audit.issues) }
-                            else if audit.checked > 0 { Label("本次已检查文件内容一致",systemImage:"checkmark.circle").foregroundStyle(Color.accentInk) }
-                        }
-                        replacement
+                    case .verify: verification
                     }
-                }.padding(.bottom,16)
-            }
-        }.padding(24).frame(width:720,height:550).background(Color.shelf)
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,12)
+            }.id(page)
+        }.padding(24).frame(width:720,height:550)
+            .font(KeptUI.body).foregroundStyle(Color.ink).background(Color.plane).tint(.accentInk)
             .onAppear { automatic = m.defaults.bool(forKey:m.auditKey) }
     }
-    @ViewBuilder private var replacement:some View {
-        let sources = m.cat.sources.filter { $0.isManagedOriginals || ($0.medium == .network && $0.verifiedIndex) }
-        if sources.count > 1 {
-            Divider().padding(.vertical,4)
-            Text("换盘前核对").font(.headline)
+
+    private func heading(_ title:String,_ hint:String) -> some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(title).font(KeptUI.section)
+            Text(hint).font(KeptUI.caption).foregroundStyle(Color.muted)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+    }
+
+    private func panel<Content:View>(@ViewBuilder _ content:()->Content) -> some View {
+        VStack(alignment:.leading,spacing:0) { content() }
+            .padding(.horizontal,16).frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
+    }
+
+    private func files(_ title:String,_ list:[String],unit:String = "个文件",hint:String) -> some View {
+        DisclosureGroup {
+            LazyVStack(alignment:.leading,spacing:8) {
+                Text(hint).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+                ForEach(list.indices,id:\.self) { i in
+                    Divider()
+                    Text(list[i]).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                }
+            }.font(KeptUI.caption).padding(.vertical,12)
+        } label:{
             HStack {
-                Picker("原位置",selection:$oldID) {
-                    Text("选择位置").tag("")
-                    ForEach(sources) { Text($0.displayName).tag($0.id) }
+                Text(title)
+                Spacer()
+                Text("\(list.count) "+unit).monospacedDigit().foregroundStyle(Color.muted)
+            }.frame(minHeight:42).contentShape(Rectangle())
+        }
+    }
+
+    private func show(_ row:SmartCollection) {
+        dismiss()
+        m.settingsPage = nil
+        m.showCollection(row,storage:true)
+    }
+
+    private func guidance(_ risk:StorageSafety.Risk) -> String {
+        switch risk {
+        case .missing: return "先在拍摄设备或备份中找回原件和配套文件。"
+        case .local: return "先保留本地原件，在独立设备上另存一份并核对。"
+        case .backup: return "先从备份取回完整原件，再导入在册。"
+        case .review: return "核对文件内容，并确认两份副本存放在不同设备上。"
+        }
+    }
+
+    @ViewBuilder private func risks(_ report:StorageInsights,safety:StorageSafety) -> some View {
+        heading("原件与副本","依据上次记录，离线位置可能有变化。查看此页不会访问 NAS 或网盘。")
+        if safety.count > 0, let row = report.categories.first {
+            panel {
+                HStack {
+                    Label("\(safety.count) 项需要核对",systemImage:"exclamationmark.shield")
+                        .font(KeptUI.section).foregroundStyle(Color.warn)
+                    Text(sizeText(row.bytes)).font(KeptUI.caption).foregroundStyle(Color.muted)
+                    Spacer()
+                    Button("在图库查看") { show(row) }.buttonStyle(ActionStyle())
+                }.frame(minHeight:60)
+                ForEach(safety.risks,id:\.self) { risk in
+                    let items = safety.groups[risk] ?? []
+                    Divider()
+                    Button {
+                        show(SmartCollection(section:"存储管理",title:risk.rawValue,reason:guidance(risk),items:items))
+                    } label:{
+                        HStack(spacing:14) {
+                            Text(risk.rawValue).fontWeight(.medium).frame(width:68,alignment:.leading)
+                            Text(guidance(risk)).font(KeptUI.caption).foregroundStyle(Color.muted)
+                            Spacer()
+                            Text("\(items.count) 项").monospacedDigit()
+                            Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.muted)
+                        }.frame(minHeight:48).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
-                Picker("新位置",selection:$newID) {
-                    Text("选择位置").tag("")
-                    ForEach(sources.filter { $0.id != oldID }) { Text($0.displayName).tag($0.id) }
-                }
-            }.onChange(of:oldID) { _,id in if newID == id { newID = "" } }
-            if let from = sources.first(where:{ $0.id == oldID }),let to = sources.first(where:{ $0.id == newID }), from.id != to.id {
-                let ids = Set(to.copies.flatMap { $0.files.map(\.hash) })
-                let missing = from.copies.flatMap(\.files).filter { !ids.contains($0.hash) }.map(\.file)
-                if from.sharesBackupStorage(with:to) { Text("这两个位置可能在同一介质上。").foregroundStyle(Color.warn) }
-                if !missing.isEmpty { files("目标索引中未找到的文件",missing) }
-                else { Text("已登记的组件均有匹配。请重新完整校验并试恢复后再处理旧盘。").foregroundStyle(Color.muted) }
             }
-            Text("按索引核对照片、视频和配套文件，不能替代整盘校验。不会移动文件或停用原位置。")
-                .font(.caption).foregroundStyle(Color.muted)
+        } else {
+            panel {
+                Label(safety.total == 0 ? "暂无素材，导入后可查看副本状态。" :
+                      "上次记录中，\(safety.total) 项素材均有独立副本。",
+                      systemImage:safety.total == 0 ? "photo" : "checkmark.circle")
+                    .frame(minHeight:60)
+            }
+        }
+        if !report.stale.isEmpty || !report.sameLocation.isEmpty || !report.sidecars.isEmpty || !report.residuals.isEmpty {
+            Text("位置与文件记录").font(KeptUI.section)
+            panel {
+                if !report.stale.isEmpty {
+                    files("未盘点或超过 90 天未核对",report.stale,unit:"个位置",hint:"在存储管理中选择对应位置，更新清单或重新校验。")
+                }
+                if !report.sameLocation.isEmpty {
+                    files("同一位置有重复文件",report.sameLocation,unit:"组",hint:"先核对各个路径。同一设备上的重复文件不能作为独立备份。")
+                }
+                if !report.sidecars.isEmpty {
+                    files("没有同名照片的 XMP 文件",report.sidecars,hint:"清单中没有对应照片，请先确认照片是否已改名或移动。")
+                }
+                if !report.residuals.isEmpty {
+                    files("外部位置仍有已删除素材的记录",report.residuals,unit:"条",hint:"包括已确认保留的副本。这里只列出索引中匹配删除指纹的路径，不会重新创建提醒。")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func space(_ rows:[SmartCollection]) -> some View {
+        heading("为 Mac 腾出空间","点击建议可先在图库选片。容量按素材统计，实际能释放多少空间以保留明细为准。")
+        if rows.isEmpty {
+            panel {
+                Label("按当前记录，暂无适合迁移或释放空间的素材。",systemImage:"internaldrive")
+                    .frame(minHeight:68)
+            }
+        } else {
+            panel {
+                ForEach(rows) { row in
+                    if row.id != rows.first?.id { Divider() }
+                    Button { show(row) } label:{
+                        HStack(spacing:14) {
+                            VStack(alignment:.leading,spacing:5) {
+                                Text(row.title).fontWeight(.semibold)
+                                Text(row.reason).font(KeptUI.caption).foregroundStyle(Color.muted)
+                            }
+                            Spacer()
+                            Text("\(row.items.count) 项 · "+sizeText(row.bytes)).monospacedDigit()
+                            Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.muted)
+                        }.frame(minHeight:76).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+        if m.settingsPages.contains(.storage) {
+            HStack {
+                Text("在存储设置中调整预留空间、添加硬盘或预览迁移。")
+                    .font(KeptUI.caption).foregroundStyle(Color.muted)
+                Spacer()
+                Button("存储设置") {
+                    dismiss()
+                    m.settingsPage = .storage
+                }.buttonStyle(ActionStyle()).disabled(m.busy || m.importWorking)
+            }
+        }
+    }
+
+    @ViewBuilder private var verification:some View {
+        heading("校验在册管理的原件",m.demo ? "演示库只核对模拟记录，不会读取真实文件。" :
+            "读取 Mac 和已接入移动硬盘上的原件并比对 SHA-256。可能耗时较长，文件不会改动。")
+        panel {
+            HStack {
+                Label(m.auditRunning ? "正在校验原件…" : "手动检查所有可用原件",systemImage:"checkmark.shield")
+                    .fontWeight(.medium)
+                Spacer()
+                if m.auditRunning {
+                    ProgressView().controlSize(.small)
+                    Button("停止") { m.auditJob?.cancel() }.buttonStyle(ActionStyle())
+                } else {
+                    Button((m.auditReport?.skipped ?? 0) > 0 ? "重新检查" : "立即检查") { m.startAudit(sample:false) }
+                        .buttonStyle(ActionStyle(primary:true)).disabled(m.busy || m.importWorking)
+                }
+            }.frame(minHeight:62)
+            Divider()
+            // Loading the saved state must not act like a click.
+            Toggle(isOn:Binding(
+                get:{ automatic },
+                set:{ on in
+                    automatic = on
+                    m.defaults.set(on,forKey:m.auditKey)
+                    if on { m.checkAuditSchedule() }
+                }
+            )) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("每天自动抽查")
+                    Text("在册运行期间，每天轮流抽查最多 20 个 Mac 本机原件。")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted)
+                }
+            }.toggleStyle(.checkbox).frame(minHeight:66)
+        }
+        if let audit = m.auditReport {
+            heading(audit.sample ? "上次抽查" : "上次手动检查",
+                audit.date.formatted(date:.abbreviated,time:.shortened)+" · 已检查 \(audit.checked) 个文件，跳过 \(audit.skipped) 个")
+            if !audit.issues.isEmpty {
+                panel {
+                    files("内容不一致、缺失或读取失败",audit.issues,hint:"包含尚未复核的历史异常。保留现有文件，核对设备连接与权限后重新检查。")
+                }
+            } else if audit.checked > 0 {
+                Label("已检查的文件未发现异常",systemImage:"checkmark.circle").foregroundStyle(Color.muted)
+            }
+            if audit.skipped > 0 {
+                Label("跳过的文件尚未核实。请接入硬盘并确认访问权限后重试。",systemImage:"exclamationmark.circle")
+                    .foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
+            }
+        } else if !m.auditRunning {
+            Text("本次打开图库后还没有校验记录。").font(KeptUI.caption).foregroundStyle(Color.muted)
         }
     }
 }

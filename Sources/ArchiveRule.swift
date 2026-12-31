@@ -6,7 +6,6 @@ struct ArchiveRule {
     let root:String
     let library:String
     let album:String
-    let kind:UploadLayout.Kind
     var validName:Bool {
         Catalog.validateName(library) && !library.hasPrefix(".") && !ManagedLocation.insidePackage(library) &&
         !ScannerEngine.forbidden.contains((library as NSString).pathExtension.lowercased())
@@ -14,7 +13,6 @@ struct ArchiveRule {
 
     init(_ source:Source,library:String,deviceRoot:String? = nil) {
         self.library = library
-        kind = source.uploadLayout?.kind ?? .folders
         let base = source.uploadRoot
         root = base
         let parts = base.split(separator:"/").map(String.init)
@@ -34,17 +32,18 @@ struct ArchiveRule {
         }
     }
     static let undated = "时间待确认"
-    static func usableProject(_ name:String) -> Bool {
-        Catalog.validateName(name) && !name.hasPrefix(".") && !ManagedLocation.insidePackage(name) &&
-        !ScannerEngine.forbidden.contains((name as NSString).pathExtension.lowercased())
+    static func validProject(_ name:String) -> Bool {
+        Catalog.validateName(name) && name.utf8.count <= 255 && !name.hasPrefix(".") &&
+        !ManagedLocation.insidePackage(name) && !ScannerEngine.forbidden.contains((name as NSString).pathExtension.lowercased())
     }
     func directory(_ year:Int,project:String? = nil) -> String {
         if let project { return album+"/项目/"+project }
         return album+"/年度/"+(year > 0 ? String(year) : Self.undated)
     }
     func relativeDirectory(_ year:Int,project:String? = nil) -> String? {
+        if let project, !Self.validProject(project) { return nil }
         let path = directory(year,project:project)
-        guard validName, project.map(Self.usableProject) != false else { return nil }
+        guard validName else { return nil }
         if path == root { return "" }
         let prefix = root == "/" ? "/" : root+"/"
         guard path.hasPrefix(prefix) else { return nil }
@@ -52,45 +51,36 @@ struct ArchiveRule {
     }
     var template:UploadLayout {
         let prefix = album == root ? "" : library+"/"
-        return UploadLayout(folder:prefix+"年度/{年份}",kind:kind,projectFolder:prefix+"项目/{项目名}")
+        return UploadLayout(folder:prefix+"年度/{年份}/{月份}")
     }
     static func isYear(_ component:String) -> Bool {
         component.count == 4 && (1900...2200).contains(Int(component) ?? 0)
     }
-    // Strip only structural levels at the beginning. Keep event folders intact.
-    func suffix(_ file:String,project:String? = nil) -> String {
-        var parts = file.split(separator:"/").map(String.init)[...]
-        if parts.count > 1 && parts.first == library { parts = parts.dropFirst() }
-        if parts.count > 2, parts.first == "项目" || parts.first == "年度" {
-            parts = parts.dropFirst(2)
-        }
-        while parts.count > 1, let first = parts.first,
-              Self.isYear(first) || first == Self.undated || first == project { parts = parts.dropFirst() }
-        return parts.joined(separator:"/")
+    static func month(_ day:String,year:Int) -> String {
+        guard year > 0 else { return "" }
+        let fields = day.split(separator:"-")
+        guard fields.count >= 2, Int(fields[0]) == year,
+              let value = Int(fields[1]), (1...12).contains(value) else { return "月份待确认" }
+        return String(format:"%02d",value)
     }
-    func issue(at path:String,year:Int,project:String? = nil) -> String? {
+    static func suffix(_ part:Component,day:String,year:Int) -> String {
+        UploadLayout.join(month(day,year:year),part.name)
+    }
+    func issue(at path:String,year:Int,month:String,project:String? = nil) -> String? {
         guard validName else { return "库名待核对" }
         guard path.hasPrefix(album+"/") else { return "库目录外" }
-        let parts = path.dropFirst(album.count+1).split(separator:"/").dropLast().map(String.init)
         if let project {
-            guard parts.first == "项目" else { return "应归项目" }
-            guard parts.count > 1, parts[1] == project else { return "项目错放" }
-        } else {
-            if parts.first == "项目" { return "应归年度" }
-            guard parts.first == "年度" else {
-                if let first = parts.first, Self.isYear(first) { return first == String(year) ? "旧版目录" : "年份错放" }
-                return "缺少年度层"
-            }
-            guard parts.count > 1 else { return "缺少年份" }
-            if parts[1] != (year > 0 ? String(year) : Self.undated) { return "年份错放" }
-            if parts.count > 2 && Self.isYear(parts[2]) { return "重复层级" }
+            return (path as NSString).deletingLastPathComponent == directory(year,project:project) ? nil : "项目目录不符"
         }
-        if parts.count > 2 && [library,"年度","项目"].contains(parts[2]) { return "重复层级" }
-        return nil
+        let parts = path.dropFirst(album.count+1).split(separator:"/").dropLast().map(String.init)
+        guard parts.first == "年度" else { return "缺少年度层" }
+        guard parts.count > 1 else { return "缺少年份" }
+        if parts[1] != (year > 0 ? String(year) : Self.undated) { return "年份错放" }
+        if parts.count > 2 && Self.isYear(parts[2]) { return "重复层级" }
+        return (path as NSString).deletingLastPathComponent == UploadLayout.join(directory(year),month) ? nil : "月份目录不符"
     }
     func proposal(_ part:Component,asset:Asset) -> String {
-        if kind == .folders || asset.project != nil { return suffix(part.file,project:asset.project?.name) }
-        return template.proposal(part,asset:asset)
+        asset.archiveProject == nil ? Self.suffix(part,day:asset.day,year:asset.year) : part.name
     }
 }
 
@@ -139,14 +129,13 @@ struct DirectoryAudit {
             }
             total += 1
             let asset = assets[id]
-            let project = asset.project?.name
+            let month = asset.archiveProject == nil ? ArchiveRule.month(asset.day,year:asset.year) : ""
             let actual = UploadLayout.join(rule.root,relative)
-            var reason = rule.issue(at:actual,year:asset.year,project:project)
+            var reason = rule.issue(at:actual,year:asset.year,month:month,project:asset.archiveProject)
             if duplicate { reason = reason.map { $0+" · 重复" } ?? "重复副本" }
             if let reason {
                 rows.append(Finding(id:rows.count,reason:reason,actual:actual,
-                                    suggested:rule.validName && project.map(ArchiveRule.usableProject) != false ?
-                                        rule.directory(asset.year,project:project) : nil,listed:list != nil))
+                                    suggested:rule.validName ? UploadLayout.join(rule.directory(asset.year,project:asset.archiveProject),month) : nil,listed:list != nil))
             }
         }
         if let list {

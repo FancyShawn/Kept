@@ -208,7 +208,15 @@ extension AssetLibrary {
 
     mutating func forgetMetadata(_ gone:Set<String>) {
         guard !gone.isEmpty else { return }
+        versionDecisions?.removeAll { gone.contains($0.source) || gone.contains($0.variant) }
+        captureEdits = captureEdits?.filter { !gone.contains($0.key) }
+        lastCaptureEdit = lastCaptureEdit?.filter { !gone.contains($0.key) }
         favorites.subtract(gone)
+        clearedFavorites?.subtract(gone)
+        clearedCategories?.subtract(gone)
+        clearedDates?.subtract(gone)
+        restoredRevisions = restoredRevisions?.filter { !gone.contains($0.key) }
+        annualArchiveIDs?.subtract(gone)
         ignoredCleanup = ignoredCleanup?.compactMapValues { ids in
             let kept = ids.subtracting(gone)
             return kept.isEmpty ? nil : kept
@@ -222,12 +230,18 @@ extension AssetLibrary {
             imageCategories?[id] = nil
             yearOverrides?[id] = nil
             migratedPhotoDays?[id] = nil
-            projectEdits?[id] = nil
         }
         mediaProjects = mediaProjects?.map { project in
             var cleaned = project
+            cleaned.archiveIDs?.subtract(gone)
             cleaned.members.subtract(gone)
             cleaned.excluded.subtract(gone)
+            cleaned.exports = project.exports?.compactMap { record in
+                var kept = record
+                kept.completed.removeAll { gone.contains($0.id) }
+                kept.remaining.removeAll { gone.contains($0) }
+                return kept.completed.isEmpty && kept.remaining.isEmpty ? nil : kept
+            }
             return cleaned
         }
     }
@@ -266,8 +280,8 @@ struct TrashPlan:Identifiable {
         var accepted = Set<String>()
         var bySource = [String:[Component]]()
         for item in items {
-            let copies = item.locations.filter { value.demo ? !$0.source.remote : $0.source.isManagedOriginals }
-            guard !item.appleControlled, !item.locations.isEmpty, value.demo || copies.isEmpty || !item.conflict else { continue }
+            let copies = item.locations.filter { $0.source.storesOriginals(inSample:value.demo) }
+            guard !item.appleControlled, !item.locations.isEmpty, copies.isEmpty || !item.conflict else { continue }
             accepted.insert(item.id)
             for location in copies {
                 bySource[location.source.id,default:[]] += location.copy.files
@@ -407,7 +421,7 @@ extension Catalog {
             if let tasks = lib.pendingCleanup { pending.formUnion(tasks.keys) }
             let hidden = lib.suppressedIDs
             var sources = lib.sources
-            if let prior = lib.lastWithdrawal { sources.append(prior.source) }
+            if let prior = lib.lastWithdrawal { sources.append(contentsOf:prior.members.map(\.source)) }
             for source in sources {
                 for copy in source.copies + (source.previousCopies ?? []) {
                     if !source.isManagedOriginals && hidden.contains(copy.id) { continue }

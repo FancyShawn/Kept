@@ -69,12 +69,30 @@ extension Source {
 }
 
 extension Catalog {
+    func samplePhotos(year:Int) throws -> Source {
+        guard demo, isMainLibrary, let group = hotGroup else { throw CatalogError("请先打开演示相册。") }
+        if let existing = appleSources.first { return existing }
+        var source = Source(name:"Photos Library",groupID:group.id,medium:.mac,appleLibraryID:UUID().uuidString)
+        source.copies = ImportPlan.sampleSource(self,year:year).copies.prefix(2).enumerated().map { index,copy in
+            var item = copy
+            let id = UUID().uuidString
+            item.applePhoto = ApplePhoto(uuid:id,favorite:index == 0,albums:["旅行"],local:true,originalExtension:copy.files[0].ext)
+            item.files = copy.files.map { file in
+                var part = file
+                part.file = id+"/"+file.name
+                return part
+            }
+            return item
+        }
+        return source
+    }
+
     var appleSources:[Source] { sources.filter(\.isApplePhotos) }
     func photoSelection(_ disks:[MountedDisk],only:String?) -> Set<String> {
         Set(appleSources.filter { ($0.id == only || only == nil) && $0.mountedPhotos(disks) != nil }.map(\.id))
     }
     mutating func mergeApplePhotos(_ source:Source) throws {
-        guard let uuid = source.appleLibraryID, !demo, isMainLibrary,
+        guard let uuid = source.appleLibraryID, isMainLibrary, demo == source.path.isEmpty,
               !allSources.contains(where:{ $0.id != source.id && $0.appleLibraryID == uuid }) else {
             throw CatalogError("这个 Apple 照片图库已接入，请从「同步 Apple 照片」更新。")
         }
@@ -113,20 +131,17 @@ extension Catalog {
 
 private extension AssetLibrary {
     mutating func promotePhoto(_ old:String,to new:String) {
+        migratePhotoEdits(from:old,to:new)
         if favorites.remove(old) != nil { favorites.insert(new) }
         if unstarredApplePhotos?.remove(old) != nil { unstarredApplePhotos?.insert(new) }
         if let date = deleted.removeValue(forKey:old), deleted[new] == nil { deleted[new] = date }
         if let year = yearOverrides?.removeValue(forKey:old), yearOverrides?[new] == nil { yearOverrides?[new] = year }
         if let category = imageCategories?.removeValue(forKey:old), imageCategories?[new] == nil { imageCategories?[new] = category }
-        let edit = projectEdits?.removeValue(forKey:old)
-        if let edit, projectEdits?[new] == nil {
-            let project = mediaProjects?.first { $0.members.contains(old) }?.id
-            assign([new],to:project)
-            projectEdits?[new] = edit
-        }
         for i in mediaProjects?.indices ?? 0..<0 {
-            mediaProjects?[i].members.remove(old)
-            mediaProjects?[i].excluded.remove(old)
+            let included = mediaProjects?[i].members.remove(old) != nil
+            let excluded = mediaProjects?[i].excluded.remove(old) != nil
+            if included && mediaProjects?[i].excluded.contains(new) != true { mediaProjects?[i].members.insert(new) }
+            if excluded && mediaProjects?[i].members.contains(new) != true { mediaProjects?[i].excluded.insert(new) }
         }
     }
 }

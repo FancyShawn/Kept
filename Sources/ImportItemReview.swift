@@ -28,20 +28,21 @@ struct ImportItemReview:View {
         let row = rows[index]
         VStack(alignment:.leading,spacing:16) {
             HStack(spacing:10) {
-                Text(row.incoming.files[0].name).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
+                Text(row.incoming.files[0].name).font(KeptUI.section).lineLimit(1).truncationMode(.middle)
+                    .help(row.incoming.files[0].name)
                 Spacer()
                 if rows.count > 1 {
-                    Button { index -= 1 } label: { Image(systemName:"chevron.left").frame(width:24,height:24) }
+                    Button { index -= 1 } label: { Image(systemName:"chevron.left") }.buttonStyle(IconActionStyle())
                         .disabled(index == 0).keyboardShortcut(.leftArrow,modifiers:[]).accessibilityLabel("上一项")
                     Text("\(index+1) / \(rows.count)").monospacedDigit().foregroundStyle(Color.muted)
-                    Button { index += 1 } label: { Image(systemName:"chevron.right").frame(width:24,height:24) }
+                    Button { index += 1 } label: { Image(systemName:"chevron.right") }.buttonStyle(IconActionStyle())
                         .disabled(index+1 == rows.count).keyboardShortcut(.rightArrow,modifiers:[]).accessibilityLabel("下一项")
                 }
             }
             HStack(alignment:.top,spacing:20) {
                 ImportThumbnail(row:row,demo:demo,staged:flow.previewFolder,cache:cache,fit:true)
-                    .id(row.id).clipShape(RoundedRectangle(cornerRadius:10))
-                ScrollView { inspector(row) }.id(row.id).frame(width:236)
+                    .id(row.id).clipShape(RoundedRectangle(cornerRadius:KeptUI.photoRadius))
+                KeptScrollView { inspector(row) }.id(row.id).frame(width:248)
             }
             HStack {
                 if row.allowed && flow.report == nil {
@@ -62,7 +63,13 @@ struct ImportItemReview:View {
         let assigned = place?.target.source.displayName ?? flow.allocated[row.id]
         let issue = flow.report?.errors[row.id]
         return VStack(alignment:.leading,spacing:12) {
-            Text(row.previouslyDeleted ? "曾经删除" : ImportCategory(row).title).font(.headline)
+            Text(row.previouslyDeleted ? "曾经删除" : ImportCategory(row).title).font(KeptUI.section)
+            let parts = row.incoming.files
+            Text("\(parts.count) 个文件 · "+sizeText(parts.reduce(0) { $0+$1.size }))
+                .font(KeptUI.caption).monospacedDigit().foregroundStyle(Color.muted)
+            if !row.incoming.day.isEmpty {
+                Text("拍摄日期  "+row.incoming.day).monospacedDigit().foregroundStyle(Color.muted)
+            }
             if let issue { Text(issue).foregroundStyle(Color.warn) }
             if preview != nil && flow.selected.contains(row.id) && place == nil {
                 Text("空间不足，暂未分配。").foregroundStyle(Color.warn)
@@ -95,7 +102,7 @@ struct ImportItemReview:View {
             Divider().padding(.bottom,4)
             Text(title).font(.callout.weight(.semibold))
             ForEach(Array(names.enumerated()),id:\.offset) { _,name in
-                Text(name).font(.caption).foregroundStyle(accent ? Color.accentInk : Color.muted)
+                Text(name).font(KeptUI.caption).foregroundStyle(accent ? Color.ink : Color.muted)
                     .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
             }
         }

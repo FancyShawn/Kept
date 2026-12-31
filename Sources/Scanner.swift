@@ -23,6 +23,22 @@ extension Catalog {
     }
 }
 
+extension Source {
+    mutating func preserveCaptureContext(from prior:[CopyInfo]) {
+        let known = Dictionary(prior.map { ($0.id,$0) },uniquingKeysWith:{ first,_ in first })
+        for i in copies.indices {
+            let current = copies[i]
+            guard let old = known[current.id] else { continue }
+            copies[i].captureFolder = old.captureFolder
+            guard old.day.count == 10, old.dateEvidence?.hasPrefix("目录") == true,
+                  current.day.count == 4, old.day.hasPrefix(current.day),
+                  current.dateEvidence?.contains("待核对") != true else { continue }
+            copies[i].day = old.day
+            copies[i].dateEvidence = old.dateEvidence
+        }
+    }
+}
+
 enum ScannerEngine {
     static let movies: Set<String> = ["MOV","MP4","M4V","AVI","MKV","MTS"]
     static let images: Set<String> = ["JPG","JPEG","HEIC","HEIF","PNG","GIF","WEBP","TIFF","TIF","DNG","ARW","NEF","CR2","CR3","RAF","RW2","ORF","AVIF","BMP"]
@@ -61,6 +77,9 @@ enum ScannerEngine {
             if let date = dateForPair(copies[photo],motion) {
                 result[photo].day = date.day
                 result[photo].dateEvidence = date.evidence
+                if result[photo].captureClock == nil, motion.day == date.day {
+                    result[photo].captureClock = motion.captureClock
+                }
             }
             consumed.insert(indices[0])
         }
@@ -80,7 +99,7 @@ enum ScannerEngine {
     }
 
     static func scan(_ input: Source, cache: URL, forImport: Bool = false, reuseCache:URL? = nil,
-                     reuseLocalIndex:Bool = false, localInputOnly:Bool = false, skipPreviews:Set<String> = [],
+                     reuseLocalIndex:Bool = false, localInputOnly:Bool = false, skipPreviews:Set<String> = [], makePreviews:Bool = true,
                      progress: @escaping @Sendable (String) -> Void) async throws -> Source {
         var source = input
         if source.diskUUID == nil { source.captureDisk() }
@@ -192,10 +211,11 @@ enum ScannerEngine {
                                                relative:components[0].file,root:root.lastPathComponent,
                                                modified:modified,formatter:df)
                 let copy = CopyInfo(day:date.day,files:components,uncertain:(pair && !verified) || mains.count > 1 || xmp.count > 1,
-                                    detectedOrigin:metadata.origin,dateEvidence:date.evidence)
+                                    detectedOrigin:metadata.origin,dateEvidence:date.evidence,
+                                    captureClock:CaptureStamp.readClock(metadata.date ?? (verified ? motionDate : nil),day:date.day))
                 if !pair && metadata.liveID != nil { unpairedDates[copy.primary] = metadata.date }
                 copies.append(copy)
-                for (index,file) in components.enumerated() where file.ext != "XMP" && !skipPreviews.contains(file.hash) {
+                for (index,file) in components.enumerated() where makePreviews && file.ext != "XMP" && !skipPreviews.contains(file.hash) {
                     if !forImport && movies.contains(file.ext) && !LocalPreview.present(LocalPreview.movie(file.hash,in:cache)) {
                         progress("生成动态预览 · "+file.name)
                     }
@@ -215,6 +235,7 @@ enum ScannerEngine {
                                            modified:nil,formatter:df)
             return date.day == "未知时间" ? nil : date
         }
+        if input.isManagedOriginals { source.preserveCaptureContext(from:input.copies) }
         source.inventory = nil
         source.scanned = Date()
         source.connected = true

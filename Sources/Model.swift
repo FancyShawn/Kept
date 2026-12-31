@@ -33,26 +33,48 @@ enum Panel:Equatable {
     case preview([String]?)
 }
 enum SettingsPage:String,CaseIterable {
-    case storage = "原件存储", previews = "离线预览", maintenance = "图库维护与恢复"
+    case storage = "日常存储", previews = "离线预览", automation = "备份与自动化", usage = "使用分析", maintenance = "图库维护与恢复"
+    case updates = "软件更新", help = "帮助中心", changes = "更新日志"
 }
 @MainActor
 final class Model: ObservableObject {
     let store: Storage
+    var guidanceEnabled = false
+    @Published var guide:GuideStep?
+    @Published var origins = Set<PhotoOrigin>()
+    @Published var startingBackup = false
     var current:Int { Calendar(identifier:.gregorian).component(.year,from:Date()) }
     @Published var cat = Catalog(demo:true)
-    @Published var all = [Asset]()
+    @Published var all = [Asset]() { didSet { cachedSafety = nil; cachedRelations = nil } }
+    var cachedRelations:PhotoRelations?
+    private var cachedSafety:StorageSafety?
+    var storageSafety:StorageSafety {
+        if let cachedSafety { return cachedSafety }
+        let result = StorageSafety(items:all,audit:auditReport)
+        cachedSafety = result
+        return result
+    }
     @Published var section = SectionID.all
     private(set) var appleTrash = [AppleTrashRow]()
     var trashCount:Int { all.filter { $0.deleted != nil }.count + appleTrash.count }
-    @Published var sourceID: String?
+    @Published var sourceID: String? {
+        didSet { if oldValue != sourceID { sourceFolder = "" } }
+    }
+    @Published var sourceFolder = ""
     @Published var selected: String?
     @Published var kind = Kind.all
     @Published var year = 0
     @Published var projectID:UUID?
-    @Published var search = ""
+    @Published var search = "" {
+        didSet { if oldValue.isEmpty && !search.isEmpty { track(.search,.gallery) } }
+    }
+    @Published var foldSimilar = true
+    @Published var expandedStacks = Set<String>()
+    @Published var pictureQuery:PictureQuery?
+    @Published var pictureRequest:UUID?
     @Published var hideFavorites = false
-    @Published var photoIndex = PhotoIndex()
-    @Published var insights = InsightIndex()
+    @Published var photoIndex = PhotoIndex() { didSet { cachedRelations = nil } }
+    @Published var insights = InsightIndex() { didSet { cachedRelations = nil } }
     let insightProgress = AnalysisProgress()
     @Published var smartScope:SmartScope?
     @Published var smartPage = SmartPage.discover
@@ -71,7 +93,7 @@ final class Model: ObservableObject {
     }
 
     func migrateApplePhotos(_ source:Source) {
-        guard !demo, !busy, !importWorking, !importing, source.isApplePhotos,
+        guard !busy, !importWorking, !importing, source.isApplePhotos, cat.appleSources.contains(where:{ $0.id == source.id }),
               source.mountedPhotos(disks) != nil else { return }
         appleMigrationID = source.id
         importing = true
@@ -89,32 +111,63 @@ final class Model: ObservableObject {
     @Published var managing = false
     @Published var organizing = false
     @Published var writingMetadata = false
+    var projectRefresh:Task<Void,Never>?
+    var folderRefresh:Task<Void,Never>?
     @Published var trashPlan:TrashPlan?
     @Published var purging = false
     @Published var groupFilter: (id:GroupID, gap:BackupGap)?
     @Published var expandedGroups = Set<GroupID>()
     @Published var importWorking = false
-    @Published var panel: Panel?
+    @Published var panel: Panel? {
+        didSet { if case .preview = panel { if case .preview = oldValue { return }; track(.preview,.gallery) } }
+    }
+    @Published var photoReview:PhotoReviewRequest?
+    @Published var exportRequest:ExportRequest?
+    @Published var exporting = false
     var previewing:Bool {
         if case .preview = panel { return true }
         return false
     }
-    @Published var settingsPage:SettingsPage?
+    @Published var usage = UsageLog()
+    @Published var usageError = ""
+    @Published var settingsPage:SettingsPage? {
+        didSet { if oldValue == nil && settingsPage != nil { track(.settings,.sidebar) } }
+    }
     var settingsPages:[SettingsPage] {
         SettingsPage.allCases.filter { page in
             switch page {
-            case .storage: return cat.isMainLibrary && !demo && !hotSetupRequired
-            case .previews: return cat.isMainLibrary
-            case .maintenance: return true
+            case .storage: return cat.isMainLibrary && !hotSetupRequired && cat.storagePreferences != nil
+            case .previews,.automation: return cat.isMainLibrary
+            case .usage,.maintenance,.updates,.help,.changes: return true
             }
         }
     }
     @Published var status = ""
     @Published var progress = ""
     @Published var disks = [MountedDisk]()
+    @Published var assistantDisk:MountedDisk?
+    @Published var activeBackup:String?
+    var backupID:UUID?
+    var backupTimer:Task<Void,Never>?
+    var backupQueue = Set<String>()
+    var nasWatch:Task<Void,Never>?
+    var nasMounts = [String:NASMount]()
+    @Published var nasStatus = [String:String]()
+    // A cancelled SMB syscall can still be blocked inside the kernel.
+    var drainingBackupPaths = Set<String>()
+    var importDirectory:URL?
+    var diskPreference:String { "disk."+cat.current.id.uuidString+(demo ? ".demo" : ".personal") }
+    func offerDisk(_ disk:MountedDisk) {
+        guard !busy, !importWorking, !importing, panel == nil, settingsPage == nil, !hotSetupRequired,
+              cat.isMainLibrary, let id = disk.uuid, assistantDisk == nil,
+              defaults.object(forKey:diskPreference+".enabled") as? Bool != false,
+              !(defaults.stringArray(forKey:diskPreference+".ignored") ?? []).contains(id) else { return }
+        assistantDisk = disk
+    }
+    @Published var backupMounts:PreviewMounts?
     @Published var proposed: Source?
     let defaults:UserDefaults
-    @Published var auditReport:OriginalAudit?
+    @Published var auditReport:OriginalAudit? { didSet { cachedSafety = nil } }
     @Published var auditRunning = false
     var auditToken = UUID()
     var auditJob:Task<Void,Never>?
@@ -123,7 +176,15 @@ final class Model: ObservableObject {
     @Published private(set) var backupFailed = false
     @Published private(set) var lastBackup:Date?
     @Published private(set) var lastBackupFile:String?
+    private var sampleBackupKey:String { "sampleBackup."+cat.workspaceID.uuidString }
+    var backupDestination:String? {
+        demo ? (defaults.string(forKey:sampleBackupKey) == nil ? nil : "演示库 · 模拟移动硬盘") : mirror
+    }
     var backupSummary:String {
+        if demo {
+            return defaults.string(forKey:sampleBackupKey) == store.list(true).first?.lastPathComponent ?
+                "已模拟备份 · 未写入外部设备" : "有新变更 · 等待模拟备份"
+        }
         if backingUp { return "正在复制并校验…" }
         if backupFailed { return "备份失败，本机快照已保留" }
         guard let lastBackup, let lastBackupFile else { return "尚无手动备份记录" }
@@ -133,24 +194,19 @@ final class Model: ObservableObject {
     var job: Task<Void,Never>?
     var demo: Bool { cat.demo }
     var source: Source? { cat.sources.first { $0.id == sourceID } }
-    var busy: Bool { !progress.isEmpty || writingMetadata || purging }
-    var heading: String { smartScope?.title ?? activeProject?.name ?? groupFilter.flatMap { cat.group($0.id)?.name } ?? section.rawValue }
+    var busy: Bool { exporting || !progress.isEmpty || writingMetadata || purging }
+    var heading: String { smartScope?.title ?? activeProject?.name ?? groupFilter.flatMap { cat.group($0.id).map(cat.storageTitle) } ?? section.rawValue }
     var noticeTask: Task<Void,Never>?
-    init(_ store:Storage, sample:Bool, defaults:UserDefaults = .standard) throws {
+    init(_ store:Storage, sample:Bool, defaults:UserDefaults = .standard, rememberSelection:Bool = true) throws {
         self.store = store
         self.defaults = defaults
         mirror = defaults.string(forKey:"externalSnapshots")
         lastBackup = defaults.object(forKey:"lastExternalBackupDate") as? Date
         lastBackupFile = defaults.string(forKey:"lastExternalBackupFile")
-        try openLibrary(sample)
+        try openLibrary(sample,rememberSelection:rememberSelection)
     }
-    func openLibrary(_ demo: Bool) throws {
-        var value: Catalog
-        let saved = try store.load(demo)
-        value = saved ?? (demo ? .example(year:current) : Catalog(demo:false))
-        value.activeIndex = 0
-        let expanded = demo && value.addDemoScenes(year:current)
-        if saved == nil || expanded || value.migratedDeletions { try store.save(value) }
+    func openLibrary(_ demo: Bool,rememberSelection:Bool = true) throws {
+        var value = try store.openCatalog(demo,year:current)
         if !demo {
             // A saved connection flag is not evidence that a volume is still available.
             // The index is valid offline. Do not stat a source when opening the library.
@@ -158,19 +214,56 @@ final class Model: ObservableObject {
         }
         expandedGroups.removeAll()
         apply(value)
+        if guidanceEnabled && needsWelcome { guide = .welcome }
+        if value.photoLibrary {
+            scheduleFolderRefresh()
+            if !demo && value.devices.contains(where:{ $0.syncProjects == true }) { scheduleProjectRefresh() }
+        }
         go(.all)
-        if !CommandLine.arguments.contains("--sample-preview") { defaults.set(!demo,forKey:"personal") }
+        if rememberSelection && !CommandLine.arguments.contains("--sample-preview") { defaults.set(!demo,forKey:"personal") }
     }
-    func apply(_ value: Catalog) {
+    func apply(_ value: Catalog,computed:[Asset]? = nil) {
         if importNotice != nil && (cat.demo != value.demo || cat.workspaceID != value.workspaceID || cat.current.id != value.current.id) {
             dismissImportNotice()
         }
         let switched = cat.workspaceID != value.workspaceID || cat.current.id != value.current.id || cat.demo != value.demo
+        if switched {
+            folderRefresh?.cancel()
+            closeGuide()
+            startingBackup = false
+        }
         cat = value
+        if switched {
+            backupTimer?.cancel()
+            backupTimer = nil
+            backupQueue.removeAll()
+            stopNASWatch()
+            if activeBackup != nil { job?.cancel(); job = nil; activeBackup = nil; backupID = nil; progress = "" }
+            assistantDisk = nil
+            importDirectory = nil
+            loadUsage()
+            scheduleBackups(\.onLaunch)
+            watchNAS()
+        }
         if sourceID != nil && source == nil { sourceID = nil }
         if projectID != nil && activeProject == nil { projectID = nil }
-        all = cat.isMainLibrary ? cat.assets() : []
+        all = cat.isMainLibrary ? (computed ?? cat.assets()) : []
+        if let ref = pictureQuery?.assetID, !all.contains(where:{ $0.id == ref && $0.deleted == nil }) {
+            pictureQuery = nil
+        }
         if switched {
+            photoReview = nil
+            exportRequest = nil
+            appleRequest = nil
+            appleMigrationID = nil
+            trashPlan = nil
+            proposed = nil
+            disks = []
+            backupMounts = nil
+            expandedStacks.removeAll()
+            pictureRequest = nil
+            pictureQuery = nil
+            foldSimilar = defaults.object(forKey:stackPreferenceKey) as? Bool ?? true
             clearInsights()
             auditToken = UUID()
             auditJob?.cancel()
@@ -214,6 +307,7 @@ final class Model: ObservableObject {
             proposed = nil
             go(.all)
             apply(next)
+            scheduleFolderRefresh()
         }
     }
     func commit(_ value: Catalog,bump:Bool = true) throws {
@@ -245,8 +339,24 @@ final class Model: ObservableObject {
         }
         if bump { value.libraries[value.activeIndex].revision += 1 }
         if value.photoLibrary { value.rememberPhone() }
+        let refresh = bump && value.photoLibrary && value.workspaceID == cat.workspaceID &&
+            value.current.id == cat.current.id && value.devices.contains { $0.syncProjects == true } &&
+            (value.projects != cat.projects || value.deleted != cat.deleted || value.current.suppressedIDs != cat.current.suppressedIDs || value.sources.contains { updated in
+                guard updated.deviceID != nil else { return false }
+                let prior = cat.sources.first { $0.id == updated.id }
+                return prior?.scanned != updated.scanned || prior?.inventory?.date != updated.inventory?.date ||
+                    prior?.folderRules != updated.folderRules || prior?.withdrawnFiles != updated.withdrawnFiles ||
+                    prior?.backupHidden != updated.backupHidden || (updated.connected && prior?.connected != true)
+            })
+        let computed = value.isMainLibrary ? value.assets() : []
+        if value.photoLibrary {
+            let same = cat.workspaceID == value.workspaceID && cat.current.id == value.current.id
+            value.queueFolders(from:same ? cat : nil,oldAssets:all,newAssets:computed)
+        }
         try store.save(value)
-        apply(value)
+        apply(value,computed:computed)
+        scheduleFolderRefresh()
+        if refresh { scheduleProjectRefresh() }
         if !demo && !stale.isEmpty {
             let removed = stale.subtracting(all.map(\.id))
             if !value.cleanUnusedPreviews(stale,in:store.cache) { note("部分本机预览未能清理") }
@@ -257,7 +367,8 @@ final class Model: ObservableObject {
     }
     // External destinations are only accessed on explicit request.
     func chooseBackupDestination() {
-        guard !demo, !backingUp else { return }
+        guard !backingUp else { return }
+        if demo { backupNow(); return }
         let picker = NSOpenPanel()
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
@@ -280,6 +391,7 @@ final class Model: ObservableObject {
     }
     func forgetBackupDestination() {
         guard !backingUp else { return }
+        if demo { defaults.removeObject(forKey:sampleBackupKey); objectWillChange.send(); return }
         mirror = nil
         backupFailed = false
         lastBackup = nil
@@ -289,7 +401,18 @@ final class Model: ObservableObject {
         }
     }
     func backupNow() {
-        guard !demo, !backingUp, let mirror else { return }
+        guard !backingUp else { return }
+        if demo {
+            perform {
+                guard let snapshot = store.list(true).first, try store.readBackup(at:snapshot).demo else {
+                    throw CatalogError("找不到演示库快照。")
+                }
+                defaults.set(snapshot.lastPathComponent,forKey:sampleBackupKey)
+                note("已核对演示快照，未写入外部设备")
+            }
+            return
+        }
+        guard let mirror else { return }
         guard let url = store.list(false).first else { backupFailed = true; return }
         backingUp = true
         backupFailed = false
@@ -315,7 +438,12 @@ final class Model: ObservableObject {
         revealFiles(source:location.source,paths:location.copy.files.map(\.file))
     }
     func revealFiles(source:Source,paths:[String],onFailure:((String)->Void)? = nil) {
-        guard !demo, !source.isApplePhotos, !source.path.isEmpty else { return }
+        if demo {
+            let message = source.connected ? "模拟定位 · "+source.name+" · "+paths.joined(separator:"、") : "模拟设备已离线"
+            if let onFailure { onFailure(message) } else { note(message) }
+            return
+        }
+        guard !source.isApplePhotos, !source.path.isEmpty else { return }
         let root = URL(fileURLWithPath:source.path,isDirectory:true)
         let files = paths.map { root.appendingPathComponent($0,isDirectory:false) }
         guard let main = files.first else { return }
@@ -386,7 +514,7 @@ final class Model: ObservableObject {
         guard importNotice?.id == notice.id else { return }
         do {
             try setBatch(notice.batchID,withdrawn:!notice.withdrawn)
-            presentImportNotice(.init(batchID:notice.batchID,count:notice.count,withdrawn:!notice.withdrawn,restored:notice.restored))
+            presentImportNotice(.init(batchID:notice.batchID,count:notice.count,withdrawn:!notice.withdrawn,restored:notice.withdrawn || notice.restored))
         } catch {
             note(error.localizedDescription)
         }
@@ -407,45 +535,45 @@ final class Model: ObservableObject {
         case .trash: return false
         }
     }
-    var visible: [Asset] {
+    var visible:[Asset] { galleryResults.items }
+    var galleryResults:GalleryResults {
         let now = current
-        let terms = search.split(whereSeparator:\.isWhitespace).map(String.init)
+        let query = GalleryQuery(search,enabled:section != .trash,photos:photoIndex,items:all)
         let results = all.filter { item in
             if let scope = smartScope, !scope.ids.contains(item.id) { return false }
             if section.isImageReview && hideFavorites && item.favorite { return false }
-            if let projectID, item.project?.id != projectID { return false }
+            if let projectID, !item.belongs(to:projectID) { return false }
             if let filter = groupFilter {
                 guard let group = cat.group(filter.id), BackupGap(item,in:group,year:now) == filter.gap else { return false }
             } else if !matches(item,section) { return false }
             return (sourceID == nil || item.locations.contains {
-                $0.source.id == sourceID && !item.releasedIDs.contains($0.source.id)
+                $0.source.id == sourceID && !item.releasedIDs.contains($0.source.id) && (sourceFolder.isEmpty || $0.copy.primary.hasPrefix(sourceFolder+"/"))
             } || sourceID.map { item.listedSources.contains($0) } == true) && (kind == .all || item.kind == kind) && (year == 0 || item.year == (year == -1 ? 0 : year)) &&
-            terms.allSatisfy { term in
-                if ["截图","截屏","#截图","#截屏"].contains(term) { return item.kind == .photo && category(item) == .screenshot }
-                if ["表情包","#表情包"].contains(term) { return item.kind == .photo && category(item) == .sticker }
-                if term.hasPrefix("#") { return photoIndex.photos[item.id]?.tags.contains(String(term.dropFirst())) == true }
-                if let info = insights.entries[item.id], info.searchText.localizedCaseInsensitiveContains(term) { return true }
-                return item.files.contains { $0.file.localizedCaseInsensitiveContains(term) } || item.locations.contains { loc in
-                    loc.copy.files.contains { $0.file.localizedCaseInsensitiveContains(term) } ||
-                    loc.copy.applePhoto?.albums.contains { $0.localizedCaseInsensitiveContains(term) } == true
-                } || item.origin.localizedCaseInsensitiveContains(term) || item.place.localizedCaseInsensitiveContains(term)
-                    || item.day.contains(term) || photoIndex.photos[item.id]?.tags.contains(where:{ $0.contains(term) }) == true
-            }
+            query.matches(item,photos:photoIndex,info:insights.entries[item.id],category:category)
         }
-        // Preview navigation and shift-click follow the order on screen.
+        // Preview navigation, range selection and actions share the rendered order.
         if section == .trash {
-            return results.sorted { ($0.deleted ?? .distantPast) > ($1.deleted ?? .distantPast) }
+            return GalleryResults(results.sorted { ($0.deleted ?? .distantPast) > ($1.deleted ?? .distantPast) })
+        }
+        if let pictureQuery, timeline {
+            let versions = insights.versions + relations.pairs.filter(\.confirmed).map(\.ids)
+            return GalleryResults(pictureQuery.ranked(results,photos:photoIndex,versions:versions),summary:query.summary)
         }
         if smartScope?.bySize == true {
-            return results.sorted { $0.bytes > $1.bytes }
+            return GalleryResults(results.sorted { $0.bytes > $1.bytes },summary:query.summary)
         }
-        return results
+        let stacks = cat.current.versionDecisions == nil ? photoIndex.groups : relations.folded
+        return GalleryResults(results,groups:canStack && foldSimilar ? stacks : [],
+                              expanded:expandedStacks,summary:query.summary)
     }
     var chosen: Asset? {
         let items = visible
         return items.first { $0.id == selected } ?? items.first
     }
     func go(_ page: SectionID, source:String? = nil) {
+        pictureRequest = nil
+        pictureQuery = nil
+        expandedStacks.removeAll()
         smartScope = nil
         if previewing { panel = nil }
         importing = false
@@ -453,7 +581,7 @@ final class Model: ObservableObject {
         organizing = false
         groupFilter = nil
         projectID = nil
-        section = page; sourceID = source; selected = nil
+        section = page; sourceID = source; sourceFolder = ""; selected = nil
         hideFavorites = false
         search = ""; year = 0; kind = .all
     }
@@ -475,13 +603,14 @@ final class Model: ObservableObject {
         }
         perform {
             try commit(value)
+            track(.favorite,.gallery,items:ids.count)
             if ids.count > 1 { note(favorite ? "已收藏 \(ids.count) 项素材" : "已取消收藏 \(ids.count) 项素材") }
         }
     }
     func mark(_ item:Asset) {
         mark([item.id],restoring:item.deleted != nil)
     }
-    func mark(_ ids:Set<String>,restoring:Bool,cleanupDetail:String? = nil) {
+    func mark(_ ids:Set<String>,restoring:Bool,cleanupDetail:String? = nil,keeping:String? = nil,stillValid:()->Bool = { true }) {
         guard !busy, !importWorking, !ids.isEmpty else { return }
         let targets = visible.filter { ids.contains($0.id) && ($0.deleted != nil) == restoring }
         guard targets.count == ids.count else { return }
@@ -493,13 +622,18 @@ final class Model: ObservableObject {
             let library = cat.current.id
             let revision = cat.current.revision
             let subject = targets.count == 1 ? "「\(targets[0].stem)」" : "\(targets.count) 项素材"
-            let risks = targets.filter { $0.favorite || $0.project != nil || $0.onlyKnownCopy }.count
-            let warning = risks == 0 ? "" : "其中 \(risks) 项已收藏、属于项目或没有第二份已核实的完整副本。\n\n"
-            guard confirm("将\(subject)移入回收站？",
+            let risks = targets.filter { $0.favorite || !$0.projects.isEmpty || $0.onlyKnownCopy }.count
+            let warning = risks == 0 ? "" : "其中 \(risks) 项已收藏、属于相册或没有第二份已核实的完整副本。\n\n"
+            let question = keeping.map { "保留「\($0)」，将同组其余 \(targets.count) 项移入回收站？" }
+                ?? "将\(subject)移入回收站？"
+            guard confirm(question,
                 (cleanupDetail ?? warning)+"将在整个图库中隐藏这些素材，重新扫描相同内容也会保留删除标记。所有位置的原件均保留，可在回收站恢复。",
                 "移入回收站") else { return }
             // runModal processes events. Never apply a confirmation to a different catalog.
-            guard cat.current.id == library, cat.current.revision == revision else { return }
+            guard cat.current.id == library, cat.current.revision == revision, stillValid() else {
+                note("图库或建议已更新，请重新核对选择")
+                return
+            }
         }
         applyTrashChange(ids,restoring:restoring)
     }
@@ -516,16 +650,9 @@ final class Model: ObservableObject {
         perform {
             try commit(value)
             if let selected, ids.contains(selected) { self.selected = nil }
+            track(restoring ? .restore : .trash,.gallery,items:ids.count)
             note(restoring ? "已恢复 \(ids.count) 项素材" : "已将 \(ids.count) 项素材移入回收站，原件已保留")
         }
-    }
-    func release(_ ids: Set<String>) {
-        guard demo else { return }
-        let eligible = Set(all.filter { $0.deleted == nil && $0.candidate(current) }.map(\.id)).intersection(ids)
-        guard !eligible.isEmpty,confirm("模拟释放 \(eligible.count) 项素材？","只更新演示库中过期的近年存储组副本，可在素材详情撤销。","模拟释放") else { return }
-        var value = cat
-        value.simulateRelease(eligible,now:current)
-        perform { try commit(value); note("已模拟释放 \(eligible.count) 项") }
     }
     func undoRelease(_ item:Asset) {
         var value = cat
@@ -550,7 +677,12 @@ final class Model: ObservableObject {
     func scan(_ proposed: Source) {
         guard !busy, cat.photoLibrary else { return }
         perform {
-            if demo { try openLibrary(false) }
+            if demo {
+                guard let source = cat.sources.first(where:{ $0.id == proposed.id }) else { return }
+                if source.remote { checkSample(source,using:.contents) }
+                else { note(source.connected ? "已核对演示记录 · "+source.name : "模拟设备已离线") }
+                return
+            }
             try validateDirectory(proposed)
             guard cat.group(proposed.groupID) != nil else { throw CatalogError("请先选择有效的存储组。") }
             if proposed.medium == .cloud || cat.group(proposed.groupID)?.medium == .cloud {
@@ -568,7 +700,8 @@ final class Model: ObservableObject {
                         Task { @MainActor in if model.busy { model.progress = message } }
                     }
                     try Task.checkCancellation()
-                    await model.finish(new)
+                    let links = DeviceMetadata.projectsForImport(at:proposed.path,catalog:context,copies:new.copies)
+                    await model.finish(new,projectBackup:links)
                 } catch {
                     await model.failed(error,source:proposed)
                 }
@@ -585,33 +718,55 @@ final class Model: ObservableObject {
         }
         perform { throw error }
     }
-    // Only the explicit storage action enters this path. Never send a demo
-    // location to scan(), which can switch to the personal library.
+    func renameBackup(_ id:GroupID,to input:String,token:LibraryEditToken) throws {
+        guard !busy, !importWorking, token == LibraryEditToken(cat), cat.photoLibrary,
+              cat.visibleBackups.contains(where:{ $0.id == id }),
+              let index = cat.groups.firstIndex(where:{ $0.id == id }) else {
+            throw CatalogError("备份已变化或正在处理任务，请返回后重试。")
+        }
+        let name = input.trimmingCharacters(in:.whitespacesAndNewlines)
+        let custom = name == cat.defaultBackupTitle(id) ? nil : name
+        if let custom {
+            guard Catalog.validateName(custom) else { throw CatalogError("请输入 1 到 80 个字，不能含斜线或换行。") }
+            guard !cat.visibleBackups.contains(where:{
+                $0.id != id && cat.backupTitle($0.id).localizedCaseInsensitiveCompare(custom) == .orderedSame
+            }) else { throw CatalogError("已有同名备份，请换一个名称。") }
+        }
+        guard custom != cat.groups[index].customBackupName else { return }
+        var next = cat
+        next.groups[index].customBackupName = custom
+        try commit(next)
+    }
+
+    // Reuse the last verification method, always within the active library.
     func recheck(_ target:Source, chooseEvidence:(Source)->Void) {
         guard !busy, !importWorking, cat.photoLibrary,
               let source = cat.sources.first(where:{ $0.id == target.id }),
-              source.remote, !source.isManagedOriginals, let group = cat.group(source.groupID) else { return }
+              source.remote || source.backupFolder == true, !source.isManagedOriginals, let group = cat.group(source.groupID) else { return }
         switch source.recheckMode(in:cat) {
         case .example:
             guard source.connected else { note("演示位置离线，已保留上次结果"); return }
+            checkSample(source,using:source.inventory.map { .listing(relative:$0.listingLibrary != nil) } ?? .contents)
             let counts = GroupCoverage(group,assets:cat.assets(),year:current)
-            note("演示数据 · "+group.name+" · "+counts.recheckSummary)
+            note("演示数据 · "+cat.storageTitle(group)+" · "+counts.recheckSummary)
         case .directory: inventory(source,request:.folder)
         case .contents: scan(source)
         case .chooseEvidence: chooseEvidence(source)
         }
     }
 
-    func finish(_ new:Source) {
+    func finish(_ new:Source,projectBackup:ProjectBackup? = nil) {
         defer { progress = ""; job = nil }
         if Task.isCancelled { note("已取消，保留上次记录"); return }
         var value = cat
-        value.updateSource(new)
+        value.updateSource(new.applyingVisibility(projectBackup,prior:cat.sources.first { $0.id == new.id }))
         perform {
+            if let projectBackup { try value.recoverProjects(projectBackup,matching:Set(new.catalogView.copies.map(\.id))) }
             try commit(value)
+            track(.scan,.storage,items:new.catalogView.copies.count)
             if !managing { go(.all) }
             if new.inventory == nil { previewRevision += 1 }
-            if managing, cat.photoLibrary, new.remote, let group = cat.group(new.groupID) {
+            if managing, cat.photoLibrary, new.remote || new.backupFolder == true, let group = cat.group(new.groupID) {
                 let counts = GroupCoverage(group,assets:all,year:current)
                 let method = new.inventory == nil ? "已校验" : "已更新清单，未读取原件"
                 let shared = cat.sources.contains { $0.groupID == group.id && $0.id != new.id }
@@ -634,15 +789,25 @@ final class Model: ObservableObject {
         }
     }
     func restore(_ specified:URL? = nil) {
+        guard !busy, !importWorking else { return }
+        if demo && specified == nil && cat.devices.contains(where:{ $0.simulatedMetadata != nil }) {
+            recoverProjectBackup(store.root)
+            return
+        }
         var target = specified
         if target == nil {
             let picker = NSOpenPanel()
-            picker.canChooseDirectories = false
-            picker.allowedContentTypes = [Self.snapshotType]
+            picker.canChooseDirectories = true
+            picker.allowedContentTypes = [Self.snapshotType,.json,.folder] + [UTType(filenameExtension:ManagedLocation.packageExtension)].compactMap { $0 }
+            picker.message = "选择管理快照、备份根目录或 storage.json。介质记录只补回相册关系，不移动原片。"
             guard picker.runModal() == .OK else { return }
             target = picker.url
         }
         guard let url = target else { return }
+        if url.hasDirectoryPath || url.pathExtension.lowercased() != Snapshot.fileExtension {
+            recoverProjectBackup(url)
+            return
+        }
         perform {
             var value = try store.readBackup(at:url)
             guard value.demo == demo else { throw CatalogError("请切换到快照对应的图库后再恢复。") }
@@ -655,6 +820,7 @@ final class Model: ObservableObject {
             if demo { value.addDemoScenes(year:current) }
             try commit(value,bump:false)
             dismissImportNotice()
+            closeGuide()
             expandedGroups.removeAll()
             settingsPage = nil
             panel = nil; go(.all); note("已恢复管理数据")
@@ -666,12 +832,41 @@ enum InventoryRequest {
     case folder
     case json(URL,relativeToLibrary:Bool = false)
     case ali(AliInventory.Connection,AliInventory.Drive,String)
+    func read(_ source:Source,in context:Catalog,progress:@escaping @Sendable (String)->Void) async throws -> Source {
+        try Task.checkCancellation()
+        guard !context.demo else { throw CatalogError("演示库不能读取外部清单。") }
+        let ordinary = !context.photoLibrary
+        var result = source
+        let snapshot:Inventory
+        switch self {
+        case .folder:
+            try DeviceMetadata.requireIdentity(for:source.path,catalog:context)
+            snapshot = try Inventory.folder(source,ordinary:ordinary,progress:progress)
+            result.connected = true
+        case .json(let url,let relativeToLibrary):
+            var listing = try Inventory.json(url,ordinary:ordinary)
+            if !ordinary && source.path.isEmpty && relativeToLibrary {
+                listing.listingLibrary = context.current.name
+            }
+            snapshot = listing
+        case .ali(let connection,let drive,let path):
+            guard !ordinary else { throw CatalogError("文件库请使用目录或文件清单。") }
+            snapshot = try await connection.fetch(drive:drive,folder:path,progress:progress)
+        }
+        try snapshot.validate()
+        result.inventory = snapshot
+        return result
+    }
+
 }
 
 extension Model {
     // Ejection invalidates availability without probing the old path.
     func volumeRemoved(_ path:String) {
         guard !demo, !path.isEmpty else { return }
+        if let mounts = backupMounts {
+            backupMounts = PreviewMounts(entries:mounts.entries.filter { !DirectoryIdentity.contains(path,$0.root) })
+        }
         disks.removeAll { $0.root == path }
         if cat.sources.contains(where:{ DirectoryIdentity.contains(path,$0.path) }) { previewRevision += 1 }
         var value = cat
@@ -692,10 +887,109 @@ extension Model {
         else { defaults.set(try AliAPI.appID(input),forKey:"alipanPublicAppID") }
     }
 
+    // Keep new locations in memory until the first read succeeds. A cancelled
+    // chooser, failed login or invalid inventory must leave no catalog entry.
+    func addBackup(_ source:Source,group:StorageGroup,joining:Bool,library:UUID,
+                   request:InventoryRequest?,sampleCheck:SampleCheck? = nil) async throws {
+        guard !busy, !importWorking, cat.photoLibrary, cat.current.id == library,
+              source.remote, !source.isApplePhotos, !source.isManagedOriginals,
+              group.id == source.groupID, !cat.allSources.contains(where:{ $0.id == source.id }) else {
+            throw CatalogError("图库已变化，请重新添加备份。")
+        }
+        guard source.medium != .phone, group.medium != .phone, group.scope != .phone else {
+            throw CatalogError("请选择 NAS 或网盘，并按全部原件或最近几年核对。")
+        }
+        guard Catalog.validateName(source.name) else { throw CatalogError("请填写有效的位置名称，最多 80 个字。") }
+        guard !cat.sources.contains(where:{
+            $0.remote && $0.name.localizedCaseInsensitiveCompare(source.name) == .orderedSame
+        }) else { throw CatalogError("已有同名位置，请修改名称。") }
+        let original = cat
+        var candidate = cat
+        if joining {
+            guard cat.shareableBackups.contains(group) else { throw CatalogError("原备份已变化，请重新选择。") }
+        } else {
+            guard cat.group(group.id) == nil, cat.backupLayer(group) != nil else { throw CatalogError("备份已变化，请重新选择。") }
+            candidate.groups.append(group)
+        }
+        if demo {
+            // Seed from the demo catalog only. Never execute a real request or
+            // accept paths, credentials or previously indexed files in the demo.
+            guard request == nil, source.path.isEmpty, source.inventory == nil, source.copies.isEmpty else {
+                throw CatalogError("演示库只能添加模拟位置。")
+            }
+            try Task.checkCancellation()
+            var mounted = Source(id:source.id,name:source.name,groupID:group.id,medium:source.medium,deviceID:source.deviceID)
+            if let sampleCheck {
+                mounted.copies = all.filter { $0.deleted == nil && !$0.conflict && group.applies($0,current) }
+                    .prefix(3).map { CopyInfo(day:$0.day,place:$0.place,files:$0.files) }
+                if !mounted.copies.isEmpty { mounted = try sampleCheck.read(mounted,in:candidate) }
+            }
+            candidate.sources.append(mounted)
+            try commit(candidate)
+            note("已添加模拟位置「"+source.name+"」")
+            return
+        }
+        if !source.path.isEmpty {
+            guard !PreviewMounts().allows(source.path) else { throw CatalogError("请选择访达中已连接的共享文件夹。") }
+            try validateDirectory(source)
+        } else if request == nil { throw CatalogError("请选择备份文件夹。") }
+        if case .ali(let connection,_,_) = request,
+           let old = cat.sources.first(where:{ $0.inventory?.aliScope?.account == connection.account.fingerprint }) {
+            throw CatalogError("这个账号已关联「"+old.name+"」，请直接检查已有备份。")
+        }
+        candidate.sources.append(source)
+        try candidate.validateBackupChanges(from:original)
+        try Task.checkCancellation()
+        progress = request == nil ? "正在校验文件内容" : "正在读取清单"
+        defer { progress = "" }
+        let update:@Sendable (String)->Void = { [weak self] text in
+            Task { @MainActor in
+                if let self, !self.progress.isEmpty && !self.cat.sources.contains(where:{ $0.id == source.id }) {
+                    self.progress = text
+                }
+            }
+        }
+        let result:Source
+        if let request {
+            result = try await request.read(source,in:candidate,progress:update)
+        } else {
+            try DeviceMetadata.requireIdentity(for:source.path,catalog:candidate)
+            result = try await ScannerEngine.scan(source,cache:store.cache,skipPreviews:candidate.current.suppressedPreviews,progress:update)
+            guard result.path == source.path else { throw CatalogError("文件夹路径已变化，请重新选择。") }
+        }
+        try Task.checkCancellation()
+        guard cat.workspaceID == original.workspaceID, cat.current.id == library,
+              cat.current.revision == original.current.revision, !demo else {
+            throw CatalogError("图库已变化，本次未添加，请重新选择。")
+        }
+        let links = request == nil ? await Task.detached {
+            DeviceMetadata.projectsForImport(at:source.path,catalog:original,copies:result.copies)
+        }.value : nil
+        try Task.checkCancellation()
+        try checkHotContext(original)
+        // Use the live catalog so mount notifications received during the read survive.
+        var next = cat
+        if !joining { next.groups.append(group) }
+        next.sources.append(result.applyingVisibility(links,prior:nil))
+        if let links { try next.recoverProjects(links,matching:Set(result.catalogView.copies.map(\.id))) }
+        try commit(next)
+        if request == nil { previewRevision += 1 }
+        note("已添加「"+source.name+"」")
+    }
+
+    func checkSample(_ source:Source,using check:SampleCheck) {
+        guard demo, !busy, !importWorking, let current = cat.sources.first(where:{ $0.id == source.id }) else { return }
+        perform {
+            var next = cat
+            next.updateSource(try check.read(current,in:cat))
+            try commit(next)
+            note("已核对演示数据 · "+current.name)
+        }
+    }
+
     func inventory(_ source:Source,request:InventoryRequest) {
         guard !demo, !busy, cat.sources.contains(where:{ $0.id == source.id }) else { return }
         let context = cat
-        let ordinary = !cat.photoLibrary
         progress = "正在读取清单…"
         job = Task.detached(priority:.utility) { [weak self] in
             guard let model = self else { return }
@@ -703,25 +997,7 @@ extension Model {
                 Task { @MainActor in if model.busy { model.progress = text } }
             }
             do {
-                var result = source
-                let snapshot:Inventory
-                switch request {
-                case .folder:
-                    try DeviceMetadata.requireIdentity(for:source.path,catalog:context)
-                    snapshot = try Inventory.folder(source,ordinary:ordinary,progress:update)
-                    result.connected = true
-                case .json(let url,let relativeToLibrary):
-                    var listing = try Inventory.json(url,ordinary:ordinary)
-                    if !ordinary && source.path.isEmpty && relativeToLibrary {
-                        listing.listingLibrary = context.current.name
-                    }
-                    snapshot = listing
-                case .ali(let connection,let drive,let path):
-                    guard !ordinary else { throw CatalogError("文件库请使用目录或文件清单。") }
-                    snapshot = try await connection.fetch(drive:drive,folder:path,progress:update)
-                }
-                try snapshot.validate()
-                result.inventory = snapshot
+                let result = try await request.read(source,in:context,progress:update)
                 try Task.checkCancellation()
                 await model.finish(result)
             } catch {

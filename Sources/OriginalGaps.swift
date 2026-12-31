@@ -12,13 +12,12 @@ struct OriginalGaps:View {
         if !items.isEmpty {
             Group {
                 if items.count > 3 {
-                    ScrollView { rows(items) }.frame(height:234)
+                    KeptScrollView { rows(items) }.frame(height:234)
                 } else {
                     rows(items)
                 }
             }.padding(.horizontal,18)
-                .background(Color.shelf,in:RoundedRectangle(cornerRadius:13))
-                .overlay { RoundedRectangle(cornerRadius:13).strokeBorder(Color.edge).allowsHitTesting(false) }
+                .background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
                 .id(gap)
         }
     }
@@ -33,14 +32,14 @@ struct OriginalGaps:View {
                         HStack(spacing:10) {
                             Text(asset.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                                 .textSelection(.enabled).help(asset.name)
-                            Text(issue.reason).font(.callout).foregroundStyle(gap == .missing ? Color.warn : Color.infoInk)
+                            Text(issue.reason).font(KeptUI.caption).foregroundStyle(gap == .listed ? Color.muted : Color.warn)
                                 .lineLimit(1).truncationMode(.middle).help(issue.reason)
                         }
                         Text(issue.action).font(.callout).foregroundStyle(Color.muted)
                             .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Button("在图库查看") {
-                        m.go(.all)
+                        m.showCollection(SmartCollection(section:"存储管理",title:"原件核对",reason:issue.reason,items:[asset]),storage:true)
                         m.selected = asset.id
                     }.foregroundStyle(Color.accentInk).fixedSize()
                     if issue.offerImport {
@@ -82,7 +81,12 @@ private struct OriginalIssue {
                 return
             }
         } else {
-            reason = gap == .missing ? "本地没有原件" : "本地原件尚未核实"
+            let status = asset.copyProtection
+            if gap == .missing && (status == .single || status == .oneVerified) {
+                reason = status.rawValue
+            } else {
+                reason = gap == .missing ? "本地未找到原件" : "本地原件尚未核实"
+            }
         }
 
         if let source = verified.first(where:{ location in

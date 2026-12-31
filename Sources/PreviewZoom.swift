@@ -4,20 +4,42 @@ import AppKit
 @MainActor final class PreviewZoom:ObservableObject {
     @Published fileprivate(set) var scale:CGFloat = 1
     static let maximum:CGFloat = 8
-    fileprivate weak var canvas:PreviewCanvas?
+    // Each comparison shares the same normalized focus, even when a tile
+    // is off screen or the two photos have different resolutions.
+    fileprivate let canvases = NSHashTable<PreviewCanvas>.weakObjects()
+    fileprivate var focus = CGPoint.zero
 
-    func set(_ value:CGFloat) { canvas?.zoom(to:value) }
+    func set(_ value:CGFloat) {
+        let scale = min(Self.maximum,max(1,value))
+        guard scale != self.scale else { return }
+        self.scale = scale
+        if scale == 1 { focus = .zero }
+        synchronize()
+    }
+    func pan(x:CGFloat,y:CGFloat) {
+        guard scale > 1 else { return }
+        let extent = (1-1/scale)/2
+        focus = CGPoint(x:min(extent,max(-extent,focus.x+x/scale)),
+                        y:min(extent,max(-extent,focus.y+y/scale)))
+        synchronize()
+    }
+    fileprivate func synchronize() {
+        for canvas in canvases.allObjects {
+            canvas.followFocus()
+            canvas.window?.invalidateCursorRects(for:canvas)
+        }
+    }
 }
 
 struct PreviewPhoto:NSViewRepresentable {
     let image:NSImage
     let zoom:PreviewZoom
+    var scrollToZoom = true
     func makeNSView(context:Context) -> PreviewCanvas {
-        let view = PreviewCanvas(zoom:zoom)
-        zoom.canvas = view
-        return view
+        PreviewCanvas(zoom:zoom)
     }
     func updateNSView(_ view:PreviewCanvas,context:Context) {
+        view.scrollToZoom = scrollToZoom
         if view.image !== image { view.image = image }
     }
 }
@@ -26,7 +48,8 @@ struct PreviewPhoto:NSViewRepresentable {
 // larger than the screen. The origin is at the bottom left, as in AppKit.
 final class PreviewCanvas:NSView {
     let control:PreviewZoom
-    var image:NSImage? { didSet { position(offset) } }
+    var scrollToZoom = true
+    var image:NSImage? { didSet { followFocus() } }
     private var offset = CGPoint.zero
     private var lastPoint:CGPoint?
     private var center:CGPoint { CGPoint(x:bounds.midX,y:bounds.midY) }
@@ -37,6 +60,7 @@ final class PreviewCanvas:NSView {
         control = zoom
         super.init(frame:.zero)
         clipsToBounds = true
+        zoom.canvases.add(self)
     }
     required init?(coder:NSCoder) { nil }
 
@@ -52,7 +76,18 @@ final class PreviewCanvas:NSView {
     }
     override func setFrameSize(_ newSize:NSSize) {
         super.setFrameSize(newSize)
-        position(offset)
+        followFocus()
+    }
+    fileprivate func followFocus() {
+        let size = imageRect.size
+        position(CGPoint(x:control.focus.x*size.width,y:control.focus.y*size.height))
+    }
+    private func shareFocus(_ point:CGPoint) {
+        position(point)
+        let size = imageRect.size
+        guard size.width > 0, size.height > 0 else { return }
+        control.focus = CGPoint(x:offset.x/size.width,y:offset.y/size.height)
+        control.synchronize()
     }
     private func position(_ desired:CGPoint) {
         let size = imageRect.size
@@ -70,13 +105,13 @@ final class PreviewCanvas:NSView {
         let next = CGPoint(x:offset.x*ratio+(anchor.x-center.x)*(1-ratio),
                            y:offset.y*ratio+(anchor.y-center.y)*(1-ratio))
         control.scale = scale
-        position(next)
-        window?.invalidateCursorRects(for:self)
+        shareFocus(next)
     }
     override func resetCursorRects() {
         if control.scale > 1 { addCursorRect(bounds,cursor:.openHand) }
     }
     override func scrollWheel(with event:NSEvent) {
+        guard scrollToZoom else { super.scrollWheel(with:event); return }
         guard event.momentumPhase.isEmpty else { return }
         let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.006 : 0.16)
         zoom(to:control.scale*exp(delta),at:convert(event.locationInWindow,from:nil))
@@ -96,7 +131,7 @@ final class PreviewCanvas:NSView {
     override func mouseDragged(with event:NSEvent) {
         guard let lastPoint else { return }
         let p = convert(event.locationInWindow,from:nil)
-        position(CGPoint(x:offset.x+p.x-lastPoint.x,y:offset.y+p.y-lastPoint.y))
+        shareFocus(CGPoint(x:offset.x+p.x-lastPoint.x,y:offset.y+p.y-lastPoint.y))
         self.lastPoint = p
     }
     override func mouseUp(with event:NSEvent) {
@@ -107,26 +142,47 @@ final class PreviewCanvas:NSView {
 
 struct PreviewZoomBar:View {
     @ObservedObject var zoom:PreviewZoom
+    var compact = false
+    var synchronized = false
+
+    private var factor:String {
+        zoom.scale == 1 ? "适应" : Double(zoom.scale).formatted(.number.precision(.fractionLength(0...2)))+"×"
+    }
+
     var body:some View {
-        HStack(spacing:4) {
-            Button { zoom.set(zoom.scale/1.25) } label:{
-                Image(systemName:"minus").frame(width:28,height:28).contentShape(Rectangle())
-            }.keyboardShortcut("-").disabled(zoom.scale <= 1).help("缩小 (⌘−)")
-            Slider(value:Binding(get:{ log2(zoom.scale) },set:{ zoom.set(exp2($0)) }),
-                   in:0...log2(PreviewZoom.maximum))
-                .controlSize(.small).frame(width:86)
-                .accessibilityLabel("图片缩放").accessibilityValue(String(format:"%.0f%%",zoom.scale*100))
-                .help("拖动缩放，⌘0 恢复适应窗口")
-            Button { zoom.set(zoom.scale*1.25) } label:{
-                Image(systemName:"plus").frame(width:28,height:28).contentShape(Rectangle())
-            }.keyboardShortcut("=").disabled(zoom.scale >= PreviewZoom.maximum).help("放大 (⌘+)")
+        HStack(spacing:3) {
+            Button { zoom.set(zoom.scale/1.25) } label:{ Image(systemName:"minus") }
+                .buttonStyle(IconActionStyle()).keyboardShortcut("-").disabled(zoom.scale <= 1)
+                .help("缩小 (⌘−)").accessibilityLabel("缩小")
+            if !compact {
+                Slider(value:Binding(get:{ log2(zoom.scale) },set:{ zoom.set(exp2($0)) }),
+                       in:0...log2(PreviewZoom.maximum))
+                    .controlSize(.small).frame(width:80)
+                    .accessibilityLabel("图片缩放").accessibilityValue(factor)
+                    .help("拖动缩放，⌘0 恢复适应窗口")
+            }
             Button { zoom.set(1) } label:{
-                Text(zoom.scale == 1 ? "适应" : String(format:"%.0f%%",zoom.scale*100))
-                    .monospacedDigit().font(.caption).frame(width:40,height:28).contentShape(Rectangle())
-            }.keyboardShortcut("0").help("恢复适应窗口 (⌘0)，百分比相对适应窗口的大小")
-        }.padding(3).background(Color.surface,in:Capsule())
+                Text(factor).monospacedDigit().font(KeptUI.caption).frame(width:38,height:28).contentShape(Rectangle())
+            }.keyboardShortcut("0").help("恢复适应窗口 (⌘0)，倍率相对适应窗口的大小")
+                .accessibilityLabel("适应窗口").accessibilityValue(factor)
+            Button { zoom.set(zoom.scale*1.25) } label:{ Image(systemName:"plus") }
+                .buttonStyle(IconActionStyle()).keyboardShortcut("=").disabled(zoom.scale >= PreviewZoom.maximum)
+                .help("放大 (⌘+)").accessibilityLabel("放大")
+        }.background(Color.surface,in:RoundedRectangle(cornerRadius:KeptUI.controlRadius))
             .background {
-                Button("") { zoom.set(zoom.scale*1.25) }.keyboardShortcut("+",modifiers:[.command,.shift]).opacity(0)
+                Group {
+                    Button("") { zoom.set(zoom.scale*1.25) }.keyboardShortcut("+",modifiers:[.command,.shift])
+                    Button("") { zoom.set(1) }.keyboardShortcut("0",modifiers:[])
+                    Button("") { zoom.set(zoom.scale*1.25) }.keyboardShortcut("=",modifiers:[])
+                    Button("") { zoom.set(zoom.scale*1.25) }.keyboardShortcut("+",modifiers:[.shift])
+                    Button("") { zoom.set(zoom.scale/1.25) }.keyboardShortcut("-",modifiers:[])
+                    if synchronized {
+                        Button("") { zoom.pan(x:0.12,y:0) }.keyboardShortcut(.leftArrow,modifiers:.shift)
+                        Button("") { zoom.pan(x:-0.12,y:0) }.keyboardShortcut(.rightArrow,modifiers:.shift)
+                        Button("") { zoom.pan(x:0,y:-0.12) }.keyboardShortcut(.upArrow,modifiers:.shift)
+                        Button("") { zoom.pan(x:0,y:0.12) }.keyboardShortcut(.downArrow,modifiers:.shift)
+                    }
+                }.opacity(0).allowsHitTesting(false).accessibilityHidden(true)
             }
     }
 }

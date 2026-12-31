@@ -227,6 +227,7 @@ struct PhotoComparison:Identifiable {
 
 struct PhotoIndex {
     var photos = [String:PhotoAnalysis]()
+    var updatedTags = Set<String>()
     var groups = [[String]]()
     var members = Set<String>()
     var missing = 0
@@ -348,6 +349,7 @@ actor PhotoAnalyzer {
             let url = LocalPreview.poster(id,in:directory)
             if let entry = autoreleasepool(invoking:{ PhotoAnalysis.read(url) }) {
                 result.photos[id] = entry
+                if prior[id]?.tags != entry.tags { result.updatedTags.insert(id) }
                 if !entry.classified { result.failed += 1 }
                 dirty = true
             } else { result.missing += 1 }
@@ -399,6 +401,16 @@ extension Model {
             }
             guard !Task.isCancelled, analysisJob == job else { return }
             photoIndex = index
+            let changed = index.updatedTags
+            if !changed.isEmpty {
+                var next = cat
+                next.queueFolders(from:cat,oldAssets:all,newAssets:all,tags:changed)
+                if next.current.pendingFolders != cat.current.pendingFolders {
+                    cat = next
+                    try store.checkpointFolders(next)
+                }
+                scheduleFolderRefresh()
+            }
             analysisProgress.done = nil
         } catch {
             if !Task.isCancelled && analysisJob == job { analysisProgress.done = nil }

@@ -5,13 +5,13 @@ enum ManagedLocation:String,Codable {
     case app, package
     static let packageExtension = "keptlib"
     static let packageName = "default."+packageExtension
-    // The macOS FAT drivers do not implement RENAME_EXCL. Reserve the
-    // final name exclusively on those volumes, including for the package.
+    // macOS FAT and SMB mounts can reject RENAME_EXCL with ENOTSUP.
+    // Reserve the final name with O_EXCL so existing files stay untouched.
     static func needsExclusiveCreate(_ directory:Int32) throws -> Bool {
         var fs = statfs()
         guard fstatfs(directory,&fs) == 0 else { throw CatalogError("无法确认硬盘格式。") }
         let format = withUnsafeBytes(of:fs.f_fstypename) { String(decoding:$0.prefix { $0 != 0 },as:UTF8.self) }
-        return format == "exfat" || format == "msdos"
+        return format == "exfat" || format == "msdos" || format == "smbfs"
     }
 
     static func insidePackage(_ path:String) -> Bool {
@@ -79,6 +79,7 @@ struct ManagedVolume {
         guard !catalog.demo, catalog.isMainLibrary, !uuid.isEmpty,
               !catalog.devices.contains(where:{ $0.root == path && $0.volumeID != uuid }) else { throw conflict }
         var device:StorageDevice
+        var recovery:ProjectBackup?
         var source:Source
         var attrs = stat()
         let found = fstatat(fd,ManagedLocation.packageName,&attrs,AT_SYMLINK_NOFOLLOW) == 0
@@ -92,6 +93,7 @@ struct ManagedVolume {
                   let library = doc.libraries.first(where:{ $0.libraryId == catalog.current.id }),
                   let location = library.locations.first(where:{ $0.directory == "." }),
                   UUID(uuidString:location.locationId) != nil else { throw conflict }
+            recovery = library.projectBackup
             if let known {
                 guard known.id == doc.storageId, known.savedDigest == digest, known.medium == .disk,
                       let stored = catalog.sources.first(where:{ $0.id == location.locationId }),
@@ -135,11 +137,15 @@ struct ManagedVolume {
         let index = next.devices.firstIndex { $0.id == device.id } ?? next.devices.count
         if index == next.devices.count { next.devices.append(device) }
         else { next.devices[index] = device }
+        if let recovery, next.current.mediaProjects == nil {
+            try next.recoverProjects(recovery)
+        }
         try next.validate()
         if !found {
             let doc = try DeviceDocument(catalog:next,device:device)
             let data = try doc.encoded()
             try publish(data,at:fd)
+            next.devices[index].syncProjects = true
             next.devices[index].savedDigest = DeviceMetadata.digest(data)
             next.devices[index].lastWrite = doc.writtenAt
             next.devices[index].lastRevision = doc.revision

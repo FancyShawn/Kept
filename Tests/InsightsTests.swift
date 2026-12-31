@@ -42,14 +42,14 @@ func exerciseInsights(_ temp:URL) async throws {
     precondition(video.similarVideo(video) && !video.similarVideo(MediaInsight(duration:60,frames:frames)))
     var photo = PhotoIndex()
     images[0].favorite = false
-    images[0].project = nil
+    images[0].projects = []
     photo.photos[images[0].id] = PhotoAnalysis(tags:[],fingerprint:0,tones:Array(repeating:0,count:81),sharpness:0,clipping:100,classified:true)
     let choices = SmartCollections(items:images,photos:photo,index:index,page:.cleanup) { _ in .ordinary }
     precondition(choices.rows.contains { $0.title == "接近全黑或全白" && $0.items.count == 1 })
     photo.photos[images[1].id] = PhotoAnalysis(tags:["星空"],fingerprint:1,tones:Array(repeating:12,count:81),sharpness:0,clipping:100,classified:true)
     images[0].favorite = true
     images[1].favorite = false
-    images[1].project = nil
+    images[1].projects = []
     let protected = SmartCollections(items:images,photos:photo,index:index,page:.cleanup) { _ in .ordinary }
     precondition(!protected.rows.contains { $0.section == "画面质量" })
     var hidden = demo
@@ -78,5 +78,21 @@ func exerciseInsights(_ temp:URL) async throws {
     let problem = try OriginalAudit.run(local,root:root,offset:nil)
     precondition(problem.issues.count == 1 && problem.checked == 1)
     precondition((try? Data(contentsOf:file)) == changed)
+    precondition(StorageSafety(items:local.assets(),audit:problem).risks == [.review])
+    try fm.removeItem(at:file)
+    let absent = try OriginalAudit.run(local,root:root,offset:nil,previous:problem)
+    precondition(StorageSafety(items:local.assets(),audit:absent).risks == [.missing])
+    var withBackup = local
+    let secondary = BackupLayer.backup.draft(.network)
+    withBackup.groups.append(secondary)
+    withBackup.sources.append(Source(name:"归档",groupID:secondary.id,path:"/Volumes/Test/Archive",connected:false,copies:[copy],medium:.network))
+    let assets = withBackup.assets()
+    precondition(StorageSafety(items:assets).protected == 1)
+    let remaining = StorageSafety(items:assets,audit:absent)
+    precondition(remaining.risks == [.backup] && remaining.findings.count == 1)
+    precondition(StorageInsights(withBackup,items:assets,safety:remaining).categories.first?.items.count == 1)
+    try data.write(to:file)
+    let repaired = try OriginalAudit.run(local,root:root,offset:nil,previous:absent)
+    precondition(repaired.issues.isEmpty && StorageSafety(items:local.assets(),audit:repaired).risks == [.local])
     print("PASS · read-only original checks catch equal-size corruption, monthly estimate deduplicates retries")
 }

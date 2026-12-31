@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>在册 Kept · 交互原型</title>
+<link rel="icon" href="../../Brand/KeptMark.png">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="gallery.css">
+<link rel="stylesheet" href="files.css">
+<link rel="stylesheet" href="storage.css">
+<link rel="stylesheet" href="smart.css">
+<link rel="stylesheet" href="flows.css">
+</head>
+<body>
+<div id="window">
+  <div id="shell">
+    <div class="rail-scrim" onclick="side(false)"></div>
+    <aside id="sidebar" aria-label="主导航"></aside>
+    <div id="desk"><header id="titlebar"></header><main id="main"></main></div>
+  </div>
+  <div id="viewer" hidden></div>
+</div>
+<div id="popup" hidden></div>
+<div id="modal" hidden></div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="icons.js"></script>
+<script src="base.js"></script>
+<script src="gallery.js"></script>
+<script src="viewer.js"></script>
+<script src="files.js"></script>
+<script src="storage.js"></script>
+<script src="smart.js"></script>
+<script src="flows.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

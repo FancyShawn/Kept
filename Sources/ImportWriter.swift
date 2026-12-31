@@ -55,7 +55,7 @@ extension Catalog {
     }
 
     func acceptsImport(_ source:Source) -> Bool {
-        guard !source.isApplePhotos, let group = importGroups.first(where:{ $0.id == source.groupID }) else { return false }
+        guard source.backupFolder != true, source.inPlace != true, !source.isApplePhotos, let group = importGroups.first(where:{ $0.id == source.groupID }) else { return false }
         let type = source.medium ?? group.medium
         return type == .mac || type == .disk
     }
@@ -154,13 +154,14 @@ struct ImportSession {
         guard !src.copies.isEmpty else { throw CatalogError("来源里没有可识别的素材。") }
         progress("正在核对目标目录…")
         let dst = try await ScannerEngine.scan(output,cache:previews.root,forImport:true,reuseCache:cache) { progress("目标 · "+$0) }
-        let plan = ImportPlan(input:src,destination:dst,library:library,project:project)
+        let plan = ImportPlan(input:src,destination:dst,library:library,project:project,
+                              projectBackup:DeviceMetadata.projectsForImport(at:from.path,catalog:library,copies:src.catalogView.copies))
         try Task.checkCancellation()
         return ImportSession(input:from,output:to,plan:plan,previews:previews,context:library)
     }
 
     func selecting(_ project:MediaProject?) -> ImportSession {
-        let updated = ImportPlan(input:plan.input,destination:plan.destination,library:context,project:project)
+        let updated = ImportPlan(input:plan.input,destination:plan.destination,library:context,project:project,projectBackup:plan.projectBackup)
         return ImportSession(input:input,output:output,plan:updated,previews:previews,context:context)
     }
 
@@ -291,19 +292,21 @@ struct ImportSession {
     func verify(_ file:FileHandle, expected:Component, copyingTo:FileHandle? = nil) throws {
         try Self.verifyContents(file,expected:expected,copyingTo:copyingTo)
     }
-    static func verifyContents(_ file:FileHandle,expected:Component,copyingTo:FileHandle? = nil) throws {
+    static func verifyContents(_ file:FileHandle,expected:Component,copyingTo:FileHandle? = nil,
+                               onChunk:()->Void = {}) throws {
         var hash = SHA256()
         while true {
             try Task.checkCancellation()
             guard let chunk = try file.read(upToCount:1_048_576), !chunk.isEmpty else { break }
             hash.update(data:chunk)
             try copyingTo?.write(contentsOf:chunk)
+            onChunk()
         }
         guard hash.finalize().map({String(format:"%02x",$0)}).joined() == expected.hash else {
             throw CatalogError("内容校验失败 · "+expected.name)
         }
     }
-    private func setHidden(_ hidden:Bool,fd:Int32) throws {
+    static func setHidden(_ hidden:Bool,fd:Int32) throws {
         var info = stat()
         let flag = UInt32(UF_HIDDEN)
         guard fstat(fd,&info) == 0,
@@ -353,7 +356,7 @@ struct ImportSession {
             }
             // FAT lacks exclusive rename. O_EXCL claims a new file and the
             // hidden flag keeps incomplete bytes out of Finder and scans.
-            if direct { try setHidden(true,fd:fd) }
+            if direct { try Self.setHidden(true,fd:fd) }
             try verify(inputFile,expected:add.part,copyingTo:out)
             try out.synchronize()
             try out.seek(toOffset:0)
@@ -388,7 +391,7 @@ struct ImportSession {
                 guard try MigrationStamp(directory,part.name).sameFile(as:part.destination) else {
                     throw CatalogError("目标已被更换，保留原件。")
                 }
-                try setHidden(false,fd:part.handle.fileDescriptor)
+                try Self.setHidden(false,fd:part.handle.fileDescriptor)
             } else if renameatx_np(directory,part.temp,directory,part.name,UInt32(RENAME_EXCL)) != 0 {
                 let reason = String(cString:strerror(errno))
                 throw CatalogError("未能安全写入 "+part.name+" · "+reason)

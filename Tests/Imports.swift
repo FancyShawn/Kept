@@ -111,14 +111,16 @@ func exerciseImports(_ root:URL,_ cache:URL) async throws {
 
     try put(src,"race.mp4","from source")
     try put(src,"changed.mp4","before")
-    try put(src,"link/file.mp4","outside")
+    try put(src,"2022/file.mp4","outside")
     try photo(src,"check.jpg",8)
     try photo(dst,"check.jpg",8)
     try put(src,"check.xmp","data")
     let stale = try await scan()
     try put(pending,"race.mp4","do not replace")
     try put(src,"changed.mp4","after!")
-    try fm.createSymbolicLink(at:pending.appendingPathComponent("link"),withDestinationURL:other)
+    let datedYear = dst.appendingPathComponent("人生相册/年度/2022")
+    try fm.createDirectory(at:datedYear,withIntermediateDirectories:true)
+    try fm.createSymbolicLink(at:datedYear.appendingPathComponent("月份待确认"),withDestinationURL:other)
     try put(dst,"check.jpg","replaced")
     let failed = stale.run(Set(stale.plan.rows.map(\.id))) { _ in }
     precondition(failed.errors.count == 4 && failed.files == 0)
@@ -139,12 +141,13 @@ func exerciseImports(_ root:URL,_ cache:URL) async throws {
     let from = Source(name:"相机",groupID:.local,path:card.path)
     let to = Source(name:"工作",groupID:.local,path:work.path,medium:.disk)
     let originalPath = "2022/杭州/trip.jpg"
-    let finalPath = "人生相册/年度/"+originalPath
+    let finalPath = "人生相册/年度/2022/月份待确认/trip.jpg"
     try photo(card,originalPath,9)
     let dated = try await ImportSession.preview(input:from,output:to,library:library,cache:cache) { _ in }
     precondition(dated.plan.rows[0].writes.first?.relative == finalPath && bytes(work,finalPath) == nil)
-    let projected = dated.selecting(MediaProject(name:"杭州行",keepLocal:false))
-    precondition(projected.plan.rows[0].writes.first?.relative == "人生相册/项目/杭州行/杭州/trip.jpg")
+    let projected = dated.selecting(MediaProject(name:"杭州行",keepLocal:false,separateFolder:true))
+    precondition(projected.plan.rows[0].writes.first?.relative == "人生相册/项目/杭州行/trip.jpg")
+    precondition(!dated.selecting(MediaProject(name:"..",separateFolder:true)).plan.rows[0].allowed)
     precondition(projected.selecting(nil).plan.rows[0].writes.first?.relative == finalPath)
     let imported = dated.run([dated.plan.rows[0].id]) { _ in }
     precondition(imported.errors.isEmpty && imported.files == 1 && bytes(work,finalPath) == bytes(card,originalPath))
@@ -152,6 +155,13 @@ func exerciseImports(_ root:URL,_ cache:URL) async throws {
     precondition(replay.plan.rows[0].kind == .duplicate && !replay.plan.rows[0].allowed)
     print("PASS · actual dated import, single library/year prefix, source preserved and replay skipped")
 
+    var stored = Source(name:"本机",groupID:.local,copies:[CopyInfo(day:"2022",files:dated.plan.rows[0].writes.map(\.output))],medium:.mac,managedLocation:.app)
+    var oldCopy = stored.copies[0]
+    oldCopy.day = "2022-07-23"
+    oldCopy.dateEvidence = "目录日期"
+    oldCopy.captureFolder = "origin"
+    stored.preserveCaptureContext(from:[oldCopy])
+    precondition(stored.copies[0].captureFolder == "origin" && stored.copies[0].day == oldCopy.day && stored.copies[0].dateEvidence == oldCopy.dateEvidence)
     let still = Component(ext:"HEIC",size:1,hash:"image",file:"a.HEIC",liveID:"abc")
     let clip = Component(ext:"MOV",size:1,hash:"clip",file:"b.MOV",liveID:"abc")
     let bad = Component(ext:"MOV",size:1,hash:"other",file:"a.MOV",liveID:"def")

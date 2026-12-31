@@ -20,27 +20,37 @@ struct WorkspaceCenter:View {
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             HStack {
-                Text("资产库与介质").font(.system(size:24,weight:.bold))
+                Text("资产库与介质").font(KeptUI.title)
+                Text(m.demo ? "演示库" : "个人库").font(KeptUI.body).foregroundStyle(Color.muted)
                 Spacer()
-            }.padding(.top,35)
-            ScrollView {
+            }.padding(.top,40)
+            KeptScrollView {
                 VStack(alignment:.leading,spacing:16) {
-                    LazyVGrid(columns:[GridItem(.adaptive(minimum:230),spacing:14)],spacing:14) {
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:230),spacing:12)],spacing:12) {
                         ForEach(m.cat.libraries) { library in libraryCard(library) }
                     }
                     let managed = m.cat.mainLibrary.sources.filter { $0.isManagedOriginals && $0.deviceID == nil }
                     HStack {
-                        Text("存储介质").font(.system(size:18,weight:.semibold))
-                        Text("\(managed.count + m.cat.devices.count)").foregroundStyle(Color.muted)
+                        Text("存储介质").font(KeptUI.section)
+                        Text("\(managed.count + m.cat.devices.count)").foregroundStyle(Color.muted).monospacedDigit()
                         Spacer()
-                        if !m.demo {
+                        if m.demo {
+                            ChoiceMenu(label:"读取身份",value:"读取身份…",tint:.accentInk) {
+                                ForEach(m.cat.devices) { device in
+                                    Button(device.name) {
+                                        failure = false
+                                        result = device.name+" · "+device.id.uuidString+" · 版本 "+String(device.lastRevision ?? 0)
+                                    }
+                                }
+                            }.disabled(m.cat.devices.isEmpty)
+                        } else {
                             Button("读取身份…") { identify() }.buttonStyle(ActionStyle())
                         }
-                        Button("登记介质") { editor = .device(StorageDevice(name:"",medium:.disk)) }
+                        Button("登记介质…") { editor = .device(StorageDevice(name:"",medium:.disk)) }
                             .buttonStyle(ActionStyle(primary:true))
-                    }.padding(.top,10)
-                    Text(m.demo ? "演示区仅模拟关联。切换到个人库后，可在选定的根目录写入介质元数据。" :
-                         "只有点击写入才会在根目录更新 \(DeviceMetadata.relativePath)。")
+                    }.padding(.top,8)
+                    Text(m.demo ? "身份核对和元数据写入只使用演示库记录，不访问实际设备。" :
+                         "首次写入后，已连接介质的相册关系会自动更新。")
                         .foregroundStyle(Color.muted).font(.callout)
                     if m.cat.devices.isEmpty && managed.isEmpty {
                         VStack(spacing:13) {
@@ -48,27 +58,27 @@ struct WorkspaceCenter:View {
                             Text("登记你的第一块介质").font(.headline)
                             Text("先在主相册的存储管理中添加位置，再将同一块盘上的位置关联起来。")
                                 .foregroundStyle(Color.muted)
-                        }.padding(35).frame(maxWidth:.infinity).background(Color.shelf,in:RoundedRectangle(cornerRadius:13))
+                        }.padding(32).frame(maxWidth:.infinity).background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
                     } else {
                         VStack(spacing:0) {
                             ForEach(managed) { source in
                                 HStack(spacing:15) {
-                                    Image(systemName:source.symbol).font(.system(size:19)).foregroundStyle(Color.accentInk)
-                                        .frame(width:39,height:39).background(Color.accentInk.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
+                                    Image(systemName:source.symbol).font(.system(size:19)).foregroundStyle(Color.muted)
+                                        .frame(width:36,height:36)
                                     VStack(alignment:.leading,spacing:6) {
                                         Text(source.displayName).font(.system(size:14,weight:.semibold))
-                                        Text(m.cat.mainLibrary.name+" · 原件存储").font(.callout).foregroundStyle(Color.muted)
+                                        Text(m.cat.mainLibrary.name+" · 日常存储").font(.callout).foregroundStyle(Color.muted)
                                     }
                                     Spacer()
                                     Button("存储管理") { m.organizing = false; m.managing = true }.foregroundStyle(Color.accentInk)
-                                }.padding(15)
+                                }.padding(16)
                                 if source.id != managed.last?.id || !m.cat.devices.isEmpty { Divider() }
                             }
                             ForEach(m.cat.devices) { d in
                                 if d.id != m.cat.devices.first?.id { Divider() }
                                 deviceRow(d)
                             }
-                        }.background(Color.shelf,in:RoundedRectangle(cornerRadius:13))
+                        }.background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
                     }
                     let missing = m.cat.mainLibrary.sources.filter { !$0.isManagedOriginals && $0.deviceID == nil && $0.medium != .phone }
                     if !missing.isEmpty {
@@ -81,13 +91,14 @@ struct WorkspaceCenter:View {
             HStack {
                 if m.writingMetadata { ProgressView().controlSize(.small) }
                 Text(result.isEmpty ? "介质文件只记录本介质的清单与同步情况。" : result)
-                    .font(.callout).foregroundStyle(failure ? Color.warn : Color.muted).textSelection(.enabled).lineLimit(3)
+                    .font(KeptUI.caption).foregroundStyle(failure ? Color.warn : Color.muted)
+                    .textSelection(.enabled).lineLimit(3).help(result)
                 Spacer()
                 if m.demo {
                     Button("切换到个人库") { m.perform { try m.openLibrary(false); m.organizing = true } }.foregroundStyle(Color.accentInk)
                 }
             }.frame(minHeight:36).padding(.bottom,10)
-        }.padding(.horizontal,26).background(Color.plane).disabled(m.busy)
+        }.padding(.horizontal,KeptUI.margin).background(Color.plane).disabled(m.busy)
         .sheet(item:$editor) { item in
             switch item {
             case .library(let library): LibraryEditor(m:m,library:library)
@@ -98,32 +109,37 @@ struct WorkspaceCenter:View {
 
     private func libraryCard(_ lib:AssetLibrary) -> some View {
         let active = lib.id == m.cat.mainLibrary.id
-        return VStack(alignment:.leading,spacing:14) {
+        return VStack(alignment:.leading,spacing:12) {
             HStack {
                 Image(systemName:lib.kind.symbol).font(.system(size:19))
-                    .foregroundStyle(lib.kind == .photos ? Color.accentInk : Color.infoInk)
-                if active { Text("当前").font(.caption).foregroundStyle(Color.accentInk) }
+                    .foregroundStyle(active ? Color.accentInk : Color.muted)
+                if active { Text("当前").font(KeptUI.caption).foregroundStyle(Color.accentInk) }
                 Spacer()
                 if active {
-                    Button { editor = .library(lib) } label:{ Image(systemName:"pencil").padding(5) }
+                    Button { editor = .library(lib) } label:{ Image(systemName:"pencil") }.buttonStyle(IconActionStyle())
                         .help("编辑资产库").accessibilityLabel("编辑资产库 "+lib.name).foregroundStyle(Color.muted)
                 }
-            }
+            }.frame(height:32)
             Button {
                 m.switchLibrary(lib.id)
             } label:{
                 VStack(alignment:.leading,spacing:7) {
                     HStack {
-                        Text(lib.name).font(.system(size:17,weight:.semibold)).lineLimit(1)
+                        Text(lib.name).font(KeptUI.section).lineLimit(1).truncationMode(.middle).help(lib.name)
                         Spacer()
                         Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.muted)
                     }
                     Text(active ? "\(lib.visiblePhotoCount) 项素材  ·  \(lib.sources.count) 个位置" : "开发中")
-                        .font(.callout).foregroundStyle(Color.muted)
+                        .font(KeptUI.caption).foregroundStyle(Color.muted).monospacedDigit()
                 }.contentShape(Rectangle())
-            }.accessibilityLabel("打开资产库 "+lib.name)
-        }.padding(17).background(active ? Color.accentInk.opacity(0.075) : Color.shelf,in:RoundedRectangle(cornerRadius:13))
-            .overlay { RoundedRectangle(cornerRadius:13).strokeBorder(active ? Color.accentInk.opacity(0.5) : Color.edge) }
+            }.accessibilityLabel("打开资产库 "+lib.name).accessibilityValue(active ? "当前资产库" : "开发中")
+        }.padding(16).background(active ? KeptUI.selection : Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
+            .overlay {
+                if active {
+                    RoundedRectangle(cornerRadius:KeptUI.panelRadius).strokeBorder(Color.accentInk.opacity(0.42))
+                        .allowsHitTesting(false)
+                }
+            }
     }
 
     private func deviceRow(_ d:StorageDevice) -> some View {
@@ -131,37 +147,38 @@ struct WorkspaceCenter:View {
         let managed = linked.contains { $0.1.isManagedOriginals }
         let names = m.cat.libraries.filter { lib in linked.contains { $0.0.id == lib.id } }.map(\.name)
         return HStack(spacing:15) {
-            Image(systemName:d.medium.icon).font(.system(size:19)).foregroundStyle(Color.accentInk)
-                .frame(width:39,height:39).background(Color.accentInk.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
+            Image(systemName:d.medium.icon).font(.system(size:19)).foregroundStyle(Color.muted)
+                .frame(width:36,height:36)
             VStack(alignment:.leading,spacing:6) {
                 HStack {
-                    Text(d.name).font(.system(size:14,weight:.semibold))
+                    Text(d.name).font(.system(size:14,weight:.semibold)).truncationMode(.middle).help(d.name)
                     Text(String(d.id.uuidString.prefix(8))).font(.caption.monospaced()).foregroundStyle(Color.muted)
                 }
                 Text(names.isEmpty ? "尚未关联位置" : names.joined(separator:"、")+" · \(linked.count) 个位置")
                     .foregroundStyle(Color.muted).font(.callout)
             }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading).help(d.id.uuidString)
             VStack(alignment:.leading,spacing:6) {
-                Text(d.root.isEmpty ? "未选根目录" : d.root).truncationMode(.middle).help(d.root)
+                Text(m.demo ? "模拟挂载" : d.root.isEmpty ? "未选根目录" : d.root).truncationMode(.middle).help(d.root)
                 Text(d.lastWrite.map { "上次写入 "+$0.formatted(date:.numeric,time:.shortened) } ?? "仅本机登记")
                     .font(.caption).foregroundStyle(Color.muted)
             }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
-            if !m.demo {
-                Button(d.root.isEmpty ? "导出元数据…" : "写入元数据…") { publish(d,export:d.root.isEmpty) }
-                    .foregroundStyle(Color.accentInk)
-                if !d.root.isEmpty {
-                    Menu {
-                        Button("导出 JSON 副本…") { publish(d,export:true) }
-                        if !managed && d.savedDigest != nil { Button("重新定位根目录…") { move(d) } }
-                    } label:{ Image(systemName:"ellipsis.circle") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                }
+            let exportOnly = !m.demo && d.root.isEmpty
+            Button(exportOnly ? "导出元数据…" : "写入元数据…") { publish(d,export:exportOnly) }
+                .buttonStyle(ActionStyle()).fixedSize()
+            if !m.demo && !d.root.isEmpty {
+                Menu {
+                    Button("导出 JSON 副本…") { publish(d,export:true) }
+                    if !managed && d.savedDigest != nil { Button("重新定位根目录…") { move(d) } }
+                } label:{ Image(systemName:"ellipsis") }
+                    .menuStyle(.button).menuIndicator(.hidden).buttonStyle(IconActionStyle())
+                    .accessibilityLabel(d.name+" 的更多操作").help("导出和定位")
             }
             if managed {
                 Text("专属图库").font(.callout).foregroundStyle(Color.muted)
             } else {
                 Button("编辑") { editor = .device(d) }.foregroundStyle(Color.accentInk).accessibilityLabel("编辑介质 "+d.name)
             }
-        }.padding(.horizontal,17).frame(minHeight:78)
+        }.padding(.horizontal,16).frame(minHeight:76)
     }
 
     private func perform(_ label:String,action:@escaping (Catalog) throws -> (Catalog?,String)) {
@@ -190,7 +207,19 @@ struct WorkspaceCenter:View {
         }
     }
     private func publish(_ device:StorageDevice,export:Bool) {
-        let info = "只包含该介质关联的库名、相对路径、大小、已知哈希、删除标记与同步记录。JSON 未加密，不含原件或授权令牌。"
+        if m.demo {
+            guard m.confirm("写入「"+device.name+"」的元数据？","只更新演示介质的版本和写入时间。","写入并回读") else { return }
+            m.perform {
+                var next = m.cat
+                guard let index = next.devices.firstIndex(where:{ $0.id == device.id }) else { throw CatalogError("介质已移除。") }
+                next.devices[index] = try DeviceMetadata.simulateWrite(device.id,catalog:next)
+                try m.commit(next,bump:false)
+                failure = false
+                result = "已模拟写入并核对「"+device.name+"」的身份。"
+            }
+            return
+        }
+        let info = "包含关联的库名、相对路径、大小、已知哈希、相册名称与归档关系、删除标记及同步记录。JSON 未加密，不含原件或授权令牌。"
         if export {
             let panel = NSSavePanel()
             panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
@@ -208,7 +237,7 @@ struct WorkspaceCenter:View {
                 return (nil,"已导出并回读 JSON。尚未确认目标介质收到此文件。")
             }
         } else {
-            guard m.confirm("写入「"+device.name+"」的元数据？",device.root+"/\(DeviceMetadata.relativePath)\n"+info+" 本次操作可能唤醒硬盘。","写入并回读") else { return }
+            guard m.confirm("写入「"+device.name+"」的元数据？",device.root+"/\(DeviceMetadata.relativePath)\n"+info+" 连接期间会自动更新相册关系。本次操作可能唤醒硬盘。","写入并回读") else { return }
             perform("正在核对身份并写入…") { catalog in
                 let saved = try DeviceMetadata.write(device.id,catalog:catalog)
                 var value = catalog
@@ -275,11 +304,13 @@ private struct LibraryEditor:View {
     var existing:Bool { m.cat.libraries.contains { $0.id == library.id } }
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
-            Text(existing ? "编辑资产库" : "新建资产库").font(.title2.bold())
-            TextField("资产库名称",text:$library.name)
-            Picker("类型",selection:$library.kind) {
-                ForEach(LibraryKind.allCases,id:\.self) { k in Text(k.rawValue).tag(k) }
-            }.pickerStyle(.segmented).disabled(existing)
+            Text(existing ? "编辑资产库" : "新建资产库").font(KeptUI.title)
+            HStack(spacing:12) {
+                Text("名称").frame(minWidth:52,alignment:.leading)
+                TextField("资产库名称",text:$library.name).textFieldStyle(.roundedBorder).controlSize(.large)
+            }
+            ChoiceSegments("类型",selection:$library.kind,showLabel:true,options:
+                LibraryKind.allCases.map { Choice($0,$0.rawValue) }).disabled(existing)
             Text(library.kind == .photos ? "独立管理照片、视频、实况组件、收藏、删除标记和备份规则。" : "按位置记录文件名和大小，支持搜索。普通文件暂不提供版本管理和自动备份。")
                 .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
             if existing { Text("ID  "+library.id.uuidString).font(.caption.monospaced()).textSelection(.enabled) }
@@ -289,10 +320,10 @@ private struct LibraryEditor:View {
                     Button("移除空库") { save(true) }
                 }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
                 Button("保存") { save(false) }.buttonStyle(ActionStyle(primary:true))
             }
-        }.padding(24).frame(width:470).background(Color.shelf)
+        }.padding(24).frame(width:470).background(Color.plane).tint(.accentInk)
     }
     func save(_ remove:Bool) {
         var value = m.cat
@@ -320,18 +351,24 @@ private struct DeviceEditor:View {
     @State private var errorText = ""
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
-            Text(m.cat.device(device.id) == nil ? "登记存储介质" : "编辑存储介质").font(.title2.bold())
+            Text(m.cat.device(device.id) == nil ? "登记存储介质" : "编辑存储介质").font(KeptUI.title)
             Text("ID  "+device.id.uuidString).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(Color.muted)
-            TextField("介质名称，如旅行硬盘",text:$device.name)
-            Picker("类型",selection:$device.medium) {
-                ForEach(Medium.allCases.filter { $0 != .phone },id:\.self) { kind in Text(kind.rawValue).tag(kind) }
-            }.pickerStyle(.segmented).disabled(device.savedDigest != nil)
+            HStack(spacing:12) {
+                Text("名称").frame(minWidth:52,alignment:.leading)
+                TextField("介质名称，如旅行硬盘",text:$device.name).textFieldStyle(.roundedBorder).controlSize(.large)
+            }
+            ChoiceField("类型",selection:$device.medium,showLabel:true,options:
+                Medium.allCases.filter { $0 != .phone }.map { Choice($0,$0.rawValue,icon:$0.icon) }).disabled(device.savedDigest != nil)
                 .onChange(of:device.medium) { _,kind in
                     if kind != .mac && kind != .disk { device.volumeID = nil }
                 }
-            if !m.demo {
+            if m.demo {
+                Label("模拟根目录 · 不访问实际设备",systemImage:"externaldrive")
+                    .font(KeptUI.caption).foregroundStyle(Color.muted)
+            } else {
                 HStack {
                     Text(device.root.isEmpty ? "可先登记，暂不绑定根目录" : device.root).lineLimit(2).truncationMode(.middle)
+                        .textSelection(.enabled).help(device.root)
                     Spacer()
                     if device.savedDigest == nil {
                         if !device.root.isEmpty { Button("清空") { device.root = ""; device.volumeID = nil } }
@@ -347,10 +384,10 @@ private struct DeviceEditor:View {
                 }
             }
             Divider()
-            Text("关联已有位置").font(.headline)
+            Text("关联已有位置").font(KeptUI.section)
             Text("勾选主相册中属于同一介质的目录。手机自动备份不参与写入。")
                 .font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
-            ScrollView {
+            KeptScrollView(gutter:.panel) {
                 VStack(alignment:.leading,spacing:9) {
                     let sources = m.cat.mainLibrary.sources.filter { !$0.isManagedOriginals && $0.medium != .phone }
                     ForEach(sources) { s in
@@ -368,8 +405,8 @@ private struct DeviceEditor:View {
                     if sources.isEmpty {
                         Text("可先保存，再到主相册的「存储管理」添加位置。").foregroundStyle(Color.muted)
                     }
-                }.padding(6).frame(maxWidth:.infinity,alignment:.leading)
-            }.frame(height:135).background(Color.plane,in:RoundedRectangle(cornerRadius:9))
+                }.padding(8).frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(height:135).background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
             Text(errorText.isEmpty ? "保存仅更新 Mac 本机。写入介质需另行确认。" : errorText)
                 .font(.callout).foregroundStyle(errorText.isEmpty ? Color.muted : Color.warn).fixedSize(horizontal:false,vertical:true)
             HStack {
@@ -377,10 +414,10 @@ private struct DeviceEditor:View {
                     Button("移除空介质") { save(true) }
                 }
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
                 Button("保存登记") { save(false) }.buttonStyle(ActionStyle(primary:true))
             }
-        }.padding(24).frame(width:570).background(Color.shelf)
+        }.padding(24).frame(width:570).background(Color.plane).tint(.accentInk)
             .onAppear { chosen = Set(m.cat.links(device.id).map { $0.1.id }) }
     }
     func save(_ remove:Bool) {
@@ -409,7 +446,7 @@ struct FilesPage:View {
         let count = locations.reduce(0) { $0+($1.inventory?.files.count ?? 0) }
         VStack(alignment:.leading,spacing:18) {
             HStack {
-                Text(m.cat.current.name).font(.system(size:24,weight:.bold)).lineLimit(1)
+                Text(m.cat.current.name).font(KeptUI.title).lineLimit(1)
                 Text("\(count) 个文件").foregroundStyle(Color.muted)
                 Spacer()
                 if !m.cat.sources.isEmpty { LocationFilter(m:m) }
@@ -422,7 +459,7 @@ struct FilesPage:View {
             if count == 0 {
                 ContentUnavailableView("还没有文件清单",systemImage:"folder",description:Text("进入存储管理，添加独立目录后点「盘点」。"))
             } else {
-                ScrollView {
+                KeptScrollView {
                     LazyVStack(alignment:.leading,spacing:10) {
                         ForEach(locations) { s in
                             let rows = (s.inventory?.files ?? []).filter { m.search.isEmpty || $0.path.localizedCaseInsensitiveContains(m.search) }

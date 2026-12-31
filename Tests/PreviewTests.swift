@@ -52,6 +52,24 @@ func exercisePreview(_ root:URL) async throws {
     try fm.moveItem(at:originals,to:offline)
     let missingSource = await LocalOriginal.resolve(assets.first { $0.kind == .live }!,in:cat,expanded:true)
     precondition(missingSource.still == nil && missingSource.video == nil)
+    let film = assets.first { $0.kind == .video }!
+    let strip = await VideoStrip.read(film,cache:cache,knownDuration:nil)
+    guard let strip else { preconditionFailure("offline clip should decode without the source") }
+    precondition(strip.frames.count <= 40 && strip.frames.count > 10)
+    precondition(strip.label(at:0.5) == "00:04 / 00:08","preview metadata: "+strip.label(at:0.5))
+    precondition(strip.frame(at:0).position == 0 && strip.frame(at:1).position > 0.90)
+    func brightness(_ x:Double) -> UInt8 {
+        let context = CGContext(data:nil,width:1,height:1,bitsPerComponent:8,bytesPerRow:1,
+                                space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue)!
+        context.draw(strip.frame(at:x).image,in:CGRect(x:0,y:0,width:1,height:1))
+        return context.data!.load(as:UInt8.self)
+    }
+    precondition(brightness(0) < brightness(0.5) && brightness(0.5) < brightness(1))
+    let old = VideoStrip(frames:strip.frames,seconds:nil)
+    precondition(old.label(at:0.5) == "50%" && old.label(at:1.1) == "100%")
+    let empty = await VideoStrip.read(film,cache:base,knownDuration:nil)
+    precondition(empty == nil)
+    print("PASS · offline video skimming, ordered frames, source time and legacy progress")
     let player = AVURLAsset(url:clip)
     let duration = try await player.load(.duration).seconds
     let tracks = try await player.loadTracks(withMediaType:.audio)

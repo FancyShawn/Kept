@@ -27,6 +27,21 @@ extension PreviewMounts {
     }
 }
 
+struct StorageCapacity {
+    let total:Int64
+    let free:Int64
+    init(sampleMac:Bool) {
+        total = sampleMac ? 512_000_000_000 : 2_000_000_000_000
+        free = sampleMac ? 128_000_000_000 : 850_000_000_000
+    }
+    init?(_ root:URL) {
+        guard let v = try? root.resourceValues(forKeys:[.volumeAvailableCapacityKey,.volumeTotalCapacityKey]),
+              let total = v.volumeTotalCapacity, total > 0, let free = v.volumeAvailableCapacity else { return nil }
+        self.total = Int64(total)
+        self.free = Int64(free)
+    }
+}
+
 extension Catalog {
     var hotGroup:StorageGroup? {
         let groups = importGroups.filter { $0.tier == .hot && ($0.scope == .recent || $0.scope == .all) }
@@ -38,13 +53,26 @@ extension Catalog {
 
     // This lookup is used on every view refresh. It must never touch a volume.
     func hotCandidate(_ source:Source,medium:Medium) -> Bool {
-        guard !source.isApplePhotos, !source.path.isEmpty, !source.remote, source.inventory?.aliScope == nil,
+        guard source.backupFolder != true, source.inPlace != true, !source.isApplePhotos, !source.path.isEmpty, !source.remote, source.inventory?.aliScope == nil,
               let group = group(source.groupID), importGroups.contains(where:{ $0.id == group.id }),
               group.scope != .phone, group.tier == .hot || group.tier == .other,
               !DeviceMetadata.isReservedPath(source.path) else { return false }
         if let device = enclosingDevice(source), device.medium != medium && device.medium != .folder { return false }
         let external = MountedDisk.root(of:source.path) != nil
         return medium == .mac ? !external && source.medium != .disk && source.diskUUID == nil : external
+    }
+
+    // Shared configuration for presentation and planning. Only hotSettings authorizes real storage.
+    var storagePreferences:HotSettings? {
+        guard demo else { return hotSettings }
+        guard photoLibrary, let local = group(.local) ?? hotGroup,
+              let mac = sources.first(where:{ $0.groupID == local.id && !$0.isApplePhotos && $0.medium == .mac }) else { return nil }
+        let disks = sources.filter { $0.groupID == local.id && !$0.isApplePhotos && $0.medium == .disk }
+        let saved = current.hotStorage
+        let ids = disks.map(\.id)
+        return HotSettings(macID:mac.id,diskIDs:saved?.diskIDs.filter { ids.contains($0) } ?? ids,
+                           recentMonths:saved?.recentMonths == 12 ? 12 : 6,
+                           reserveBytes:max(0,saved?.reserveBytes ?? 50_000_000_000))
     }
 
     var hotSettings:HotSettings? {
@@ -62,13 +90,25 @@ extension Catalog {
 }
 
 extension Model {
+    func toggleSampleConnection(_ source:Source) {
+        guard demo, !busy, !importWorking,
+              let index = cat.sources.firstIndex(where:{ $0.id == source.id }) else { return }
+        var next = cat
+        next.sources[index].connected.toggle()
+        perform { try commit(next); if next.sources[index].connected { scheduleBackups(\.onMount) } }
+    }
+
     var usesPreviousMacLocation:Bool {
-        guard let id = cat.current.hotStorage?.macID else { return false }
+        guard !demo, let id = cat.current.hotStorage?.macID else { return false }
         return !cat.sources.contains { $0.id == id && $0.isAppOriginals(in:store.root) }
     }
     var hotSetupRequired:Bool { !demo && cat.isMainLibrary && (cat.hotSettings == nil || usesPreviousMacLocation) }
 
     var availableHotDisks:[MountedDisk] {
+        if demo {
+            return cat.sources.filter { $0.medium == .disk && !$0.isApplePhotos && $0.connected && $0.groupID == cat.hotGroup?.id }
+                .map { MountedDisk(root:$0.name,uuid:$0.id) }
+        }
         let mounts = PreviewMounts()
         return disks.filter { disk in
             guard let id = disk.uuid, !id.isEmpty,
@@ -79,13 +119,13 @@ extension Model {
     }
 
     func saveManagedStorage(keeping:[Source],adding:[MountedDisk],recentMonths:Int,reserveBytes:Int64,years:Int,scope:Scope? = nil) throws {
-        guard !demo, cat.isMainLibrary, !busy, !importWorking, [6,12].contains(recentMonths),
+        guard cat.isMainLibrary, !busy, !importWorking, [6,12].contains(recentMonths),
               reserveBytes >= 0, (1...100).contains(years),
               scope == nil || scope == .recent || scope == .all else {
             throw CatalogError("请核对存储设置，等待当前任务完成。")
         }
         var next = cat
-        var group = cat.hotGroup ?? StorageGroup(name:"原件存储",scope:.recent,medium:.mac)
+        var group = cat.hotGroup ?? StorageGroup(name:StorageGroup.dailyTitle,scope:.recent,medium:.mac)
         group.scope = scope ?? group.scope
         group.years = years
         if let index = next.groups.firstIndex(where:{ $0.id == group.id }) {
@@ -93,10 +133,20 @@ extension Model {
         } else {
             var suffix = 2
             while next.groups.contains(where:{ $0.name == group.name }) {
-                group.name = "原件存储 \(suffix)"
+                group.name = StorageGroup.dailyTitle+" \(suffix)"
                 suffix += 1
             }
             next.groups.insert(group,at:0)
+        }
+        if demo {
+            guard let current = cat.storagePreferences, keeping.allSatisfy({ current.diskIDs.contains($0.id) }),
+                  adding.allSatisfy({ availableHotDisks.contains($0) }) else { throw CatalogError("模拟位置已变化，请重新选择。") }
+            let ids = keeping.map(\.id) + adding.compactMap(\.uuid)
+            guard Set(ids).count == ids.count else { throw CatalogError("每块硬盘只能添加一次。") }
+            next.libraries[next.activeIndex].hotStorage = HotSettings(macID:current.macID,diskIDs:ids,recentMonths:recentMonths,reserveBytes:reserveBytes)
+            try commit(next)
+            expandedGroups.insert(group.id)
+            return
         }
         var mac = cat.sources.first { $0.isAppOriginals(in:store.root) }
             ?? Source(name:"Mac 本机",groupID:group.id,path:store.originals.path,connected:false,medium:.mac,managedLocation:.app)

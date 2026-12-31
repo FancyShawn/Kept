@@ -3,15 +3,14 @@ import SwiftUI
 struct CategoryMenu:View {
     @ObservedObject var m:Model
     let ids:Set<String>
+    var presentation:ChoicePresentation = .compact
     var body:some View {
-        Menu {
+        ChoiceMenu(label:"调整分类",value:"调整分类",icon:"tag",tint:.accentInk,presentation:presentation) {
             ForEach(ImageCategory.allCases,id:\.self) { category in
                 Button("标为"+category.rawValue) { m.setCategory(category,for:ids) }
             }
             Divider()
             Button("恢复自动分类") { m.setCategory(nil,for:ids) }
-        } label:{
-            Label("调整分类",systemImage:"tag")
         }.disabled(m.busy || m.importWorking)
     }
 }
@@ -27,7 +26,7 @@ struct ImageClassification:View {
                 Text(manual?.rawValue ?? hint.map { "疑似"+$0.category.rawValue } ?? "图片分类")
                     .fontWeight(.medium)
                 Spacer()
-                CategoryMenu(m:m,ids:[asset.id]).menuStyle(.borderlessButton).fixedSize()
+                CategoryMenu(m:m,ids:[asset.id]).fixedSize()
             }
             if manual != nil {
                 Text("手动标记 · 仅在本图库生效").font(.caption).foregroundStyle(Color.muted)
@@ -63,7 +62,7 @@ private struct AnalysisStatus:View {
     var body:some View {
         HStack(spacing:10) {
             if m.analysisPaused {
-                Text("已暂停")
+                Text("本机分析已暂停")
                 Button("继续分析") { m.analysisPaused = false }.foregroundStyle(Color.accentInk)
             } else if let done = progress.done {
                 ProgressView(value:Double(done),total:Double(max(1,m.photoIDs.count))).frame(width:82)
@@ -83,7 +82,8 @@ private struct AnalysisStatus:View {
 
 struct SmartGallery:View {
     @ObservedObject var m:Model
-    @State private var expanded = false
+    let navigation:BrowserNavigation
+    private var expanded:Bool { navigation.expandedSections.contains("自动标签") }
     private struct Album:Identifiable {
         let id:String
         let cover:Asset
@@ -121,11 +121,12 @@ struct SmartGallery:View {
         let collections = m.smartPage == .discover ? albums(items,assets:assets) : []
         VStack(alignment:.leading,spacing:0) {
             HStack {
-                Text("智能整理").font(.system(size:24,weight:.bold))
+                Text(m.smartPage.rawValue).font(KeptUI.title)
+                BrowserArrows(m:m,navigation:navigation).padding(.leading,8)
                 Spacer()
                 if !items.isEmpty { AnalysisStatus(m:m,progress:m.analysisProgress) }
-            }.padding(.top,36)
-            InsightControls(m:m,progress:m.insightProgress).padding(.top,12).padding(.bottom,16)
+                InsightControls(m:m,progress:m.insightProgress).padding(.leading,6)
+            }.padding(.top,34).padding(.bottom,16)
             if m.smartPage == .discover && !review.isEmpty {
                 reviewButton(review).padding(.bottom,18)
             }
@@ -140,32 +141,51 @@ struct SmartGallery:View {
                 warnings
                 SmartCleanupView(m:m,plan:m.cleanupPlan)
             } else {
-                ScrollView {
-                    LazyVStack(alignment:.leading,spacing:16) {
-                        warnings
-                        if !items.isEmpty {
-                        HStack(alignment:.firstTextBaseline) {
-                            Text("自动标签").font(.system(size:18,weight:.semibold))
-                            Text("\(collections.count)").foregroundStyle(Color.muted)
-                            Spacer()
-                            if collections.count > 5 {
-                                Button(expanded ? "收起" : "查看全部") { expanded.toggle() }.foregroundStyle(Color.accentInk)
+                ScrollViewReader { reader in
+                    KeptScrollView {
+                        LazyVStack(alignment:.leading,spacing:13) {
+                            if m.insights.finished {
+                                let n = m.insights.entries.values.filter(\.previewOnly).count
+                                Text("本次深入分析 \(m.insights.entries.count) 项 · \(n) 项仅有预览 · \(m.insights.unavailable) 项不可用。可搜索图片文字和相机型号。")
+                                    .font(KeptUI.caption).foregroundStyle(Color.muted)
+                            } else {
+                                Text("在 Mac 上分析预览。深入分析可识别文字、相似面孔、地点和重复视频。")
+                                    .font(KeptUI.caption).foregroundStyle(Color.muted)
                             }
-                        }
-                        if collections.isEmpty {
-                            Text(m.photoIndex.photos.isEmpty ? "等待分析可用的预览" : "暂未识别出常用场景")
-                                .foregroundStyle(Color.muted).padding(.vertical,18)
-                        } else {
-                            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:12),count:5),spacing:12) {
-                                ForEach(collections.prefix(expanded ? collections.count : 5)) { album in
-                                    albumButton(album)
+                            warnings
+                            PhotoReviewLinks(m:m)
+                            if !items.isEmpty {
+                                HStack(alignment:.firstTextBaseline) {
+                                    Text("自动标签").font(KeptUI.section)
+                                    Text("\(collections.count) 个").font(KeptUI.caption).monospacedDigit().foregroundStyle(Color.muted)
+                                    Spacer()
+                                    if collections.count > 5 {
+                                        Button(expanded ? "收起" : "查看全部") {
+                                            if expanded { navigation.expandedSections.remove("自动标签") }
+                                            else { navigation.expandedSections.insert("自动标签") }
+                                        }.foregroundStyle(Color.accentInk)
+                                    }
+                                }.id("自动标签")
+                                if collections.isEmpty {
+                                    Text(m.photoIndex.photos.isEmpty ? "等待分析可用的预览" : "暂未识别出常用场景")
+                                        .foregroundStyle(Color.muted).padding(.vertical,18)
+                                } else {
+                                    LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:12),count:5),spacing:12) {
+                                        ForEach(collections.prefix(expanded ? collections.count : 5)) { album in
+                                            albumButton(album)
+                                        }
+                                    }
                                 }
                             }
+                            InsightRows(m:m,navigation:navigation)
+                        }.padding(.vertical,21)
+                    }.id(m.smartPage)
+                        .onAppear {
+                            if let anchor = navigation.discoveryAnchor {
+                                reader.scrollTo(anchor,anchor:.top)
+                            }
                         }
-                        }
-                        InsightRows(m:m)
-                    }.padding(.vertical,21)
-                }.id(m.smartPage).scrollIndicators(.hidden)
+                }
             }
         }.padding(.horizontal,28).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
     }
@@ -206,7 +226,7 @@ struct SmartGallery:View {
         if m.photoIndex.missing > 0 {
             HStack {
                 Text("\(m.photoIndex.missing) 张照片缺少可用预览")
-                if !m.demo { Button("补齐离线预览") { m.settingsPage = .previews }.foregroundStyle(Color.accentInk) }
+                Button("补齐离线预览") { m.settingsPage = .previews }.foregroundStyle(Color.accentInk)
             }.foregroundStyle(Color.warn)
         }
         if m.photoIndex.failed > 0 { Text("\(m.photoIndex.failed) 张照片未能生成标签，仍可比较相似度。").foregroundStyle(Color.warn) }
@@ -214,7 +234,11 @@ struct SmartGallery:View {
     }
 
     private func albumButton(_ album:Album) -> some View {
-        Button { m.showTag(album.id) } label:{
+        Button {
+            navigation.discoveryAnchor = "自动标签"
+            m.showTag(album.id)
+            navigation.tagSearch = m.search
+        } label:{
             Color.clear.aspectRatio(1.46,contentMode:.fit)
                 .overlay { MediaFrame(asset:album.cover,store:m.store,revision:m.previewRevision) }
                 .overlay { LinearGradient(colors:[.clear,.black.opacity(0.76)],startPoint:.center,endPoint:.bottom) }

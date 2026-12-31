@@ -22,12 +22,23 @@ struct LibraryDropdown:View {
     @Binding var isPresented:Bool
     @State private var highlighted:Int?
     @FocusState private var focused:Bool
-    private let rowHeight:CGFloat = 54
+    private let rowHeight:CGFloat = 50
+    private var environmentIndex:Int { m.cat.libraries.count + (m.cat.isMainLibrary ? 1 : 0) }
+
+    private func heading(_ name:String) -> some View {
+        Text(name).font(KeptUI.caption).foregroundStyle(Color.muted)
+            .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,12).padding(.top,5)
+    }
 
     private func choose(_ index:Int) {
         isPresented = false
         guard !m.busy, !m.importWorking else { return }
-        if m.cat.isMainLibrary && index == m.cat.libraries.count {
+        if index == environmentIndex || index == environmentIndex+1 {
+            let demo = index == environmentIndex
+            if m.demo != demo {
+                m.perform { try m.openLibrary(demo) }
+            }
+        } else if m.cat.isMainLibrary && index == m.cat.libraries.count {
             m.panel = nil
             m.organizing = true
         } else if m.cat.libraries.indices.contains(index) {
@@ -51,7 +62,8 @@ struct LibraryDropdown:View {
         let libraries = m.cat.libraries
         ScrollViewReader { scroll in
             VStack(spacing:4) {
-                ScrollView {
+                heading("资产库")
+                KeptScrollView(gutter:.panel) {
                     VStack(spacing:0) {
                         ForEach(libraries.indices,id:\.self) { index in
                             let library = libraries[index]
@@ -78,13 +90,25 @@ struct LibraryDropdown:View {
                         }
                     }
                 }
-                .frame(height:rowHeight*CGFloat(min(libraries.count,6)))
+                .frame(height:rowHeight*CGFloat(min(libraries.count,5)))
                 .scrollBounceBehavior(.basedOnSize)
                 if m.cat.isMainLibrary {
                     Divider().padding(.horizontal,8)
                     item(libraries.count) {
                         Text("管理资产库与介质…").font(.system(size:13)).frame(height:34)
                     }
+                }
+                Divider().padding(.horizontal,8)
+                heading("切换环境")
+                ForEach([true,false],id:\.self) { demo in
+                    item(environmentIndex + (demo ? 0 : 1)) {
+                        HStack(spacing:10) {
+                            Image(systemName:demo ? "play.rectangle" : "person.crop.circle").frame(width:17)
+                            Text(demo ? "演示库" : "个人库")
+                            Spacer()
+                            if demo == m.demo { Image(systemName:"checkmark").foregroundStyle(Color.accentInk) }
+                        }.frame(height:34)
+                    }.accessibilityAddTraits(demo == m.demo ? .isSelected : [])
                 }
             }
             .focusable().focused($focused).focusEffectDisabled()
@@ -94,7 +118,7 @@ struct LibraryDropdown:View {
             }
             .onKeyPress(keys:[.upArrow,.downArrow]) { key in
                 let next = (highlighted ?? m.cat.activeIndex) + (key.key == .upArrow ? -1 : 1)
-                let index = min(max(next,0),m.cat.isMainLibrary ? libraries.count : libraries.count-1)
+                let index = min(max(next,0),environmentIndex+1)
                 highlighted = index
                 if libraries.indices.contains(index) { scroll.scrollTo(index) }
                 return .handled

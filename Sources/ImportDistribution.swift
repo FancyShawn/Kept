@@ -56,13 +56,7 @@ struct ImportDistribution:View {
         }
         writes = assigned
         locationOnly = proposal.bytes == 0
-        simulated = false
-    }
-
-    init(simulating target:Source,rows:[ImportRow]) {
-        writes = [Destination(0,target,macID:target.medium == .disk ? "" : target.id,rows:rows)]
-        locationOnly = rows.allSatisfy { $0.kind == .restore }
-        simulated = true
+        simulated = session.catalog.demo
     }
 
     var body:some View {
@@ -117,44 +111,34 @@ struct ImportMigrationNotice:View {
     @Binding var balance:Bool
 
     var body:some View {
-        HStack(spacing:14) {
-            if balance {
-                Text("将自动迁移").fontWeight(.medium).foregroundStyle(Color.warn).fixedSize()
-                VStack(alignment:.leading,spacing:6) {
-                    ForEach(proposal.session.targets.indices,id:\.self) { index in
-                        let target = proposal.session.targets[index]
-                        if let rows = proposal.smart.moves[target.id], !rows.isEmpty {
-                            route(to:target,index:index,rows:rows)
-                        }
-                    }
+        let plan = proposal.plan(balance)
+        HStack(spacing:16) {
+            Image(systemName:balance ? "arrow.right.arrow.left" : "info.circle")
+                .foregroundStyle(balance ? Color.warn : Color.muted)
+            VStack(alignment:.leading,spacing:4) {
+                if !plan.unplaced.isEmpty {
+                    Text("当前分配方案无法完成导入。").fontWeight(.medium)
+                    Text("请调整选择或更换存储方案后再试。").font(KeptUI.caption).foregroundStyle(Color.muted)
+                } else if balance {
+                    let names = proposal.session.targets.compactMap { target in
+                        (plan.moves[target.id] ?? []).isEmpty ? nil : target.source.displayName
+                    }.joined(separator:"、")
+                    Text("先迁移 \(plan.moveCount) 项旧原件至「"+names+"」 · "+sizeText(plan.moveBytes))
+                        .fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(names)
+                    Text("校验通过后移除本机原件，撤回导入不会移回。")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted)
+                } else {
+                    Text("本次不移动旧原件").fontWeight(.medium)
+                    Text("已按现有空间重新分配，下次导入仍会自动判断。")
+                        .font(KeptUI.caption).foregroundStyle(Color.muted)
                 }
-                Text("撤回导入不会移回").foregroundStyle(Color.muted).fixedSize()
-            } else {
-                Image(systemName:"info.circle").foregroundStyle(Color.muted).accessibilityHidden(true)
-                Text("这次导入不移动旧原件。下次导入仍会自动判断。")
-            }
+            }.fixedSize(horizontal:false,vertical:true)
             Spacer(minLength:4)
             Button(balance ? "仅本次不迁移" : "恢复自动迁移") { balance.toggle() }
                 .buttonStyle(.plain).foregroundStyle(Color.accentInk).fixedSize()
                 .help(balance ? "只用现有空间分配本批素材，下次导入会自动判断。" : "恢复这次导入的自动迁移方案。")
-        }.font(.callout).foregroundStyle(Color.ink)
-            .padding(.horizontal,12).padding(.vertical,9)
-            .background(Color.surface,in:RoundedRectangle(cornerRadius:8,style:.continuous))
-    }
-
-    private func route(to target:HotTarget,index:Int,rows:[ImportRow]) -> some View {
-        let source = proposal.session.mac?.source.displayName ?? MacModel.current.rawValue
-        let amount = proposal.movedYears(rows)+"\(rows.count) 项旧原件 · "+sizeText(HotDistribution.bytes(rows))
-        return HStack(spacing:7) {
-            Image(systemName:"internaldrive").foregroundStyle(Color.accentInk)
-            Text(source).lineLimit(1).truncationMode(.middle)
-            Image(systemName:"arrow.right").foregroundStyle(Color.muted).padding(.horizontal,2)
-            Image(systemName:"externaldrive").foregroundStyle(ImportDistribution.color(index))
-            Text(target.source.name).lineLimit(1).truncationMode(.middle)
-            Text(amount).monospacedDigit().foregroundStyle(Color.muted).fixedSize().padding(.leading,4)
-        }
-        .accessibilityElement(children:.ignore)
-        .accessibilityLabel("从"+source+"迁移至"+target.source.name+"，"+amount)
-        .help("从"+source+"迁移至"+target.source.name+"，校验目标副本后才移除原位置文件。")
+        }.font(KeptUI.body).foregroundStyle(Color.ink).monospacedDigit()
+            .padding(.horizontal,16).padding(.vertical,12)
+            .background(Color.shelf,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius,style:.continuous))
     }
 }

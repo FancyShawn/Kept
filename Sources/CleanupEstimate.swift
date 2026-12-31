@@ -16,7 +16,7 @@ struct CleanupEstimate {
             for location in item.locations {
                 let source = location.source
                 guard !item.releasedIDs.contains(source.id),
-                      demo ? (source.medium == .mac || source.medium == .disk) : source.isManagedOriginals else { continue }
+                      source.storesOriginals(inSample:demo) else { continue }
                 guard !source.isApplePhotos, !source.remote, source.inventory == nil,
                       demo || Self.managed(source), !location.copy.uncertain,
                       location.copy.files.first?.hash == item.id else {

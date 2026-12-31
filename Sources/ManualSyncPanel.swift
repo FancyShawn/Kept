@@ -6,18 +6,16 @@ struct ManualSyncPanel:View {
     let source:Source
     @Environment(\.dismiss) private var dismiss
     @State private var plan:ManualPlan?
-    @State private var demoSource:Source?
     @State private var inventory:Source?
     @State private var message = ""
     private enum Filter:String,CaseIterable { case missing = "待补传", misplaced = "目录待整理", review = "待核对", all = "全部" }
     @State private var filter = Filter.all
-    @State private var editingLayout = false
     @State private var showingDetails = false
     var initialYear:Int? = nil
     @State private var work:Task<Void,Never>?
     @State private var progress = ""
     private var current:Source {
-        demoSource ?? m.cat.sources.first(where:{ $0.id == source.id }) ?? source
+        m.cat.sources.first(where:{ $0.id == source.id }) ?? source
     }
     private var group:StorageGroup { m.cat.group(source.groupID) ?? m.cat.firstGroup }
     @State private var years = [Int]()
@@ -32,18 +30,17 @@ struct ManualSyncPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:14) {
-                Text("按年检查备份").font(.title2.bold())
-                Text(source.name).foregroundStyle(Color.muted).lineLimit(1)
-                if m.demo { Text("演示 · 关闭后重置").font(.caption).foregroundStyle(Color.warn) }
+                Text("按年检查备份").font(KeptUI.title)
+                Text(source.name).foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle).help(source.name)
+                if m.demo { Text("演示库").font(KeptUI.caption).foregroundStyle(Color.muted) }
                 Spacer()
                 if let plan {
-                    Picker("年份",selection:Binding(get:{ plan.year },set:{ load($0) })) {
-                        ForEach(years,id:\.self) { year in
-                            Text((year == 0 ? ArchiveRule.undated : String(year)+" 年")+(current.annualChecks?[year] == nil ? "" : " · 有记录")).tag(year)
-                        }
-                    }.labelsHidden().frame(width:145).disabled(work != nil)
+                    ChoiceField("年份",selection:Binding(get:{ plan.year },set:{ load($0) }),options:
+                        years.map { year in
+                            Choice(year,(year == 0 ? ArchiveRule.undated : String(year)+" 年")+(current.annualChecks?[year] == nil ? "" : " · 有记录"))
+                        }).frame(width:168).disabled(work != nil)
                 }
-                Button("关闭") { work?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { work?.cancel(); dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(ActionStyle())
             }
             if let plan {
                 summary(plan)
@@ -76,16 +73,6 @@ struct ManualSyncPanel:View {
         .sheet(item:$inventory) { location in InventoryEditor(m:m,source:location) }
         .onChange(of:m.cat.current.revision) { _,_ in
             if let year = plan?.year { load(year) }
-        }
-        .sheet(isPresented:$editingLayout) {
-            if let plan {
-                UploadLayoutEditor(rule:m.cat.archiveRule(current),year:plan.year) { layout in
-                    var value = current
-                    value.uploadLayout = layout
-                    try save(value)
-                    load(plan.year)
-                }
-            }
         }
         .onAppear {
             years = availableYears()
@@ -129,9 +116,9 @@ struct ManualSyncPanel:View {
         let text = notice(p)
         return HStack(spacing:14) {
             Image(systemName:p.aligned && p.misplaced.isEmpty ? "checkmark.circle" : "info.circle")
-                .font(.system(size:20)).foregroundStyle(p.aligned ? Color.accentInk : Color.muted)
+                .font(.system(size:20)).foregroundStyle(p.aligned ? Color.muted : Color.warn)
             VStack(alignment:.leading,spacing:5) {
-                Text(text.title).font(.headline)
+                Text(text.title).font(KeptUI.section)
                 Text(text.hint).font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
             }
             Spacer()
@@ -158,26 +145,20 @@ struct ManualSyncPanel:View {
                         if !p.files.isEmpty {
                             Text("\(p.files.count) 个来源文件 · "+sizeText(p.bytes)).monospacedDigit()
                         }
-                        if p.projectCount > 0 { Text("项目目录优先 · \(p.projectCount) 项") }
-                        Button("设置年度子目录…") { showingDetails = false; editingLayout = true }
+                        Text(p.includesProjects ? "包含相册文件夹，请核对整个位置。" : "按拍摄年月存放。").foregroundStyle(Color.muted)
                     }.padding(18).frame(width:360,alignment:.leading)
                 }
             Spacer()
-            Menu("导出") {
+            ChoiceMenu(label:"导出",value:"导出",presentation:.field) {
                 Button("导出核对单…") { export(p) }
-                if !m.demo && !p.needsWholePosition {
-                    Button("另存清单工具…") { saveTool() }
+                if !p.needsWholePosition {
+                    Button("另存离线年度清单工具…") { saveTool() }
                 }
             }.fixedSize()
-            if m.demo {
-                Button("重新校验") {
-                    load(p.year)
-                    message = "仅使用演示数据核对，没有访问实际设备。"
-                }.buttonStyle(ActionStyle(primary:true))
-            } else if p.needsWholePosition || !p.misplaced.isEmpty || p.relativeFolder == nil {
+            if p.needsWholePosition || !p.misplaced.isEmpty || p.relativeFolder == nil {
                 Button("重新校验…") { inventory = current }.buttonStyle(ActionStyle(primary:true))
             } else {
-                Menu("重新校验") {
+                ChoiceMenu(label:"重新校验",value:"重新校验",presentation:.field) {
                     Button("校验整个位置…") { inventory = current }
                     Divider()
                     Button("导入年度清单…") { select(p,recovered:false) }
@@ -200,14 +181,14 @@ struct ManualSyncPanel:View {
             // If a single category already contains all rows, a filter
             // would simply repeat the result above.
             if [p.uploads.count,p.misplaced.count,review].contains(where:{ $0 > 0 && $0 < p.rows.count }) {
-                Picker("筛选",selection:$filter) {
-                    if !p.uploads.isEmpty { Text("待补传 \(p.uploads.count)").tag(Filter.missing) }
-                    if !p.misplaced.isEmpty { Text("目录待整理 \(p.misplaced.count)").tag(Filter.misplaced) }
-                    if review > 0 { Text("待核对 \(review)").tag(Filter.review) }
-                    Text("全部 \(p.rows.count)").tag(Filter.all)
-                }.pickerStyle(.segmented).labelsHidden()
+                ChoiceSegments("筛选",selection:$filter,options:[
+                    p.uploads.isEmpty ? nil : Choice(Filter.missing,"待补传 \(p.uploads.count)"),
+                    p.misplaced.isEmpty ? nil : Choice(Filter.misplaced,"目录待整理 \(p.misplaced.count)"),
+                    review > 0 ? Choice(Filter.review,"待核对 \(review)") : nil,
+                    Choice(Filter.all,"全部 \(p.rows.count)")
+                ].compactMap { $0 })
             }
-            ScrollView {
+            KeptScrollView {
                 LazyVStack(spacing:0) {
                     if visible.isEmpty { Text("此分类暂无文件").foregroundStyle(Color.muted).padding() }
                     ForEach(visible) { row in
@@ -232,12 +213,12 @@ struct ManualSyncPanel:View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(folder,forType:.string)
                                 }
-                            } else if let part = row.file, !m.demo {
-                                Button("定位来源") { reveal([part]) }.disabled(part.root.isEmpty)
+                            } else if let part = row.file {
+                                Button("定位来源") { reveal([part]) }.disabled(!m.demo && part.root.isEmpty)
                                 if let batch = row.batch, let files = p.batches[batch], files.count > 1 {
                                     Button("同批 \(files.count) 个") { reveal(files) }
                                         .help("在访达选中同一来源目录、传到同一目标目录的待补传文件")
-                                        .disabled(part.root.isEmpty)
+                                        .disabled(!m.demo && part.root.isEmpty)
                                 }
                                 if let path = row.destination {
                                     Button("复制目标目录") {
@@ -262,7 +243,6 @@ struct ManualSyncPanel:View {
         m.revealFiles(source:source,paths:parts.map(\.original)) { message = $0 }
     }
     private func save(_ value:Source) throws {
-        if m.demo { demoSource = value; return }
         var catalog = m.cat
         guard let i = catalog.sources.firstIndex(where:{ $0.id == value.id }) else { throw CatalogError("位置已移除。") }
         catalog.sources[i] = value
@@ -286,6 +266,11 @@ struct ManualSyncPanel:View {
         } catch { message = error.localizedDescription }
     }
     private func select(_ p:ManualPlan,recovered:Bool) {
+        if m.demo {
+            do { record(try p.sampleReceipt(from:current,in:m.cat,recovered:recovered),for:p) }
+            catch { message = error.localizedDescription }
+            return
+        }
         let picker = NSOpenPanel()
         picker.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         picker.canChooseDirectories = recovered
@@ -321,6 +306,7 @@ struct ManualSyncPanel:View {
         }
     }
     private func saveTool() {
+        if m.demo { message = "已模拟另存离线清单工具，未写入磁盘。"; return }
         let picker = NSSavePanel()
         picker.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         picker.allowedContentTypes = [.html]
@@ -336,6 +322,7 @@ struct ManualSyncPanel:View {
         } catch { message = error.localizedDescription }
     }
     private func export(_ p:ManualPlan) {
+        if m.demo { message = "已模拟导出核对单 · "+sizeText(Int64(p.report().count)); return }
         let picker = NSSavePanel()
         picker.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         picker.nameFieldStringValue = "在册-核对单-"+p.period+".txt"
@@ -345,45 +332,5 @@ struct ManualSyncPanel:View {
             try p.report().write(to:url,options:.withoutOverwriting)
             message = "已导出含来源和目标路径的文本核对单，请妥善保管。未复制原片。"
         } catch { message = error.localizedDescription }
-    }
-}
-
-private struct UploadLayoutEditor:View {
-    let rule:ArchiveRule
-    let year:Int
-    let save:(UploadLayout)throws->Void
-    @State private var draft:UploadLayout
-    @State private var failure = ""
-    @Environment(\.dismiss) private var dismiss
-    init(rule:ArchiveRule,year:Int,save:@escaping (UploadLayout)throws->Void) {
-        self.rule = rule
-        self.year = year
-        self.save = save
-        _draft = State(initialValue:rule.template)
-    }
-    var body:some View {
-        VStack(alignment:.leading,spacing:14) {
-            Text("年份下的子目录").font(.title2.bold())
-            Text(rule.directory(year)).textSelection(.enabled).foregroundStyle(Color.accentInk)
-            Text("只影响未归入项目的素材。项目素材直接归入「项目 / 项目名」，保留原子目录。")
-                .font(.callout).foregroundStyle(Color.muted)
-            Picker("子目录",selection:$draft.kind) {
-                ForEach(UploadLayout.Kind.allCases,id:\.self) { kind in Text(kind.rawValue).tag(kind) }
-            }
-            Text("仅影响这个位置各年份的补传建议。已保存的计划可能需要更新。不会移动文件或限制整位置核对范围。")
-                .font(.callout).foregroundStyle(Color.muted)
-            if !failure.isEmpty { Text(failure).foregroundStyle(Color.warn) }
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                Button("保存") {
-                    do {
-                        try draft.validate()
-                        try save(draft)
-                        dismiss()
-                    } catch { failure = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction)
-            }
-        }.padding(24).frame(width:480)
     }
 }

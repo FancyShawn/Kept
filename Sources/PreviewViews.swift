@@ -1,49 +1,19 @@
 import SwiftUI
 import AVKit
 
-private struct ResolvedCover:View {
-    let original:LocalOriginal
-    let asset:Asset
-    let store:Storage
-    let revision:Int
-    let fit:Bool
-    var body:some View {
-        GeometryReader { geo in
-            if let image = original.still {
-                Image(decorative:image,scale:1).resizable().interpolation(.high)
-                    .aspectRatio(contentMode:fit ? .fit : .fill)
-                    .frame(width:geo.size.width,height:geo.size.height).clipped()
-            } else {
-                MediaFrame(asset:asset,store:store,fit:fit,revision:revision)
-            }
-        }
-    }
-}
+// Use AVKit directly so command-line builds link the macOS player framework.
+private struct PreviewPlayer: NSViewRepresentable {
+    let player: AVPlayer
 
-struct InspectorCover:View {
-    @ObservedObject var m:Model
-    let a:Asset
-    @State private var original = LocalOriginal()
-    private var selected:Bool { m.settingsPage == nil && m.selected == a.id && !a.sample }
-    var body:some View {
-        ResolvedCover(original:original,asset:a,store:m.store,revision:m.previewRevision,fit:m.section.showWholeImage)
-            .overlay(alignment:.bottomLeading) {
-                if selected {
-                    Text(original.stillLabel ?? (LocalPreview.present(LocalPreview.poster(a.id,in:m.store.cache)) ? "离线预览" : "暂无预览"))
-                        .font(.system(size:10,weight:.medium)).foregroundStyle(.white)
-                        .padding(.horizontal,7).padding(.vertical,4)
-                        .background(.black.opacity(0.54),in:Capsule()).padding(9)
-                }
-            }
-            .task(id:selected && m.panel == nil) {
-                original = LocalOriginal()
-                // Do not probe the automatically highlighted first item at startup.
-                guard selected && m.panel == nil else { return }
-                do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
-                guard m.panel == nil else { return }
-                let resolved = await LocalOriginal.resolve(a,in:m.cat,expanded:false)
-                if !Task.isCancelled { original = resolved }
-            }
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
     }
 }
 
@@ -59,7 +29,7 @@ struct OfflineViewer<Header:View>:View {
     @State private var loading = true
 
     private var caption:String {
-        if a.sample { return "演示库仅提供示例静态图" }
+        if a.sample { return playing ? "演示库 · 静音示例短片" : "演示库 · 示例图片" }
         if playing {
             if let label = original.videoLabel { return label+" · 完整视频" }
             return "离线预览 · 静音抽帧，最长 5 秒"
@@ -76,7 +46,7 @@ struct OfflineViewer<Header:View>:View {
             ZStack {
                 Color.photoMat
                 if playing, let player, let item = player.currentItem {
-                    VideoPlayer(player:player)
+                    PreviewPlayer(player:player)
                         .onAppear { player.play() }
                         .onDisappear { player.pause() }
                         .onReceive(item.publisher(for:\.status)) { status in
@@ -97,8 +67,8 @@ struct OfflineViewer<Header:View>:View {
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
             HStack(spacing:14) {
-                Text("\(a.kind.rawValue)  ·  \(sizeText(a.bytes))  ·  \(caption)")
-                    .font(.caption).foregroundStyle(Color.muted).lineLimit(1).help(caption)
+                Text("\(a.name) · \(sizeText(a.bytes)) · \(caption)")
+                    .font(KeptUI.caption).foregroundStyle(Color.muted).lineLimit(1).truncationMode(.middle).help(a.name+" · "+caption)
                 Spacer()
                 if player != nil && cover != nil {
                     Button(playing ? "查看封面" : (original.videoLabel != nil ? "播放原片" : "播放预览")) {
@@ -106,16 +76,16 @@ struct OfflineViewer<Header:View>:View {
                         playing.toggle()
                     }.buttonStyle(ActionStyle()).fixedSize()
                 }
-                if !a.sample && a.locations.isEmpty {
+                if a.locations.isEmpty {
                     Text("历史记录 · 原件位置待核对").foregroundStyle(Color.warn)
-                } else if !a.sample && a.locations.allSatisfy({ $0.source.isApplePhotos }) {
+                } else if a.locations.allSatisfy({ $0.source.isApplePhotos }) {
                     Text("原件由 Apple 照片管理").foregroundStyle(Color.muted)
-                } else if !a.sample {
-                    Menu {
+                } else {
+                    ChoiceMenu(label:"取原片位置",value:"定位原片",icon:"folder",tint:.muted) {
                         ForEach(a.locations.filter { !$0.source.isApplePhotos }) { loc in
                             Button(loc.source.displayName+"  ·  "+loc.copy.primary) { m.revealOriginal(loc) }
                         }
-                    } label:{ Label("在访达中取原片",systemImage:"folder") }
+                    }
                         .fixedSize().help("选择后将访问原片和附件，可能唤醒硬盘或下载文件")
                 }
             }.padding(.horizontal,20).frame(height:player == nil ? 34 : 48)
@@ -139,8 +109,7 @@ struct OfflineViewer<Header:View>:View {
     }
 
     private func cachedPlayer() -> AVPlayer? {
-        guard !a.sample, let hash = a.motionHash else { return nil }
-        let url = LocalPreview.movie(hash,in:m.store.cache)
+        guard let url = LocalPreview.clipURL(a,in:m.store.cache) else { return nil }
         return LocalPreview.present(url) ? AVPlayer(url:url) : nil
     }
     private func fallback(failed:AVPlayer) {
@@ -163,9 +132,9 @@ struct PreviewStatus:View {
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             if m.demo {
-                Label("演示库使用随应用提供的静态示例图。",systemImage:"photo.on.rectangle")
-                Text("个人库在扫描或导入后会保留本机缩略图，以及视频和实况照片的静音抽帧预览。").foregroundStyle(Color.muted)
-            } else if summary?.total == 0 {
+                Label("演示库使用随应用提供的图片和静音短片。",systemImage:"photo.on.rectangle")
+            }
+            if summary?.total == 0 {
                 Label("还没有可预览的素材",systemImage:"photo.on.rectangle.angled").font(.headline)
                 Text("导入照片或视频后，可在这里查看本机预览占用的空间，或补齐缺少的预览。")
                     .foregroundStyle(Color.muted)
@@ -185,9 +154,9 @@ struct PreviewStatus:View {
                     Text("选一个位置补齐，优先选择 Mac 或移动硬盘。多个位置可能存有同一原件。")
                         .font(.callout).foregroundStyle(Color.muted)
                     if s.candidates.isEmpty {
-                        Text("没有可读取的位置。请先接入归档目录并完整校验。").foregroundStyle(Color.warn)
+                        Text(m.demo ? "缺少随应用提供的示例图。" : "没有可读取的位置。请先接入归档目录并完整校验。").foregroundStyle(Color.warn)
                     }
-                    ScrollView {
+                    KeptScrollView {
                         VStack(spacing:10) {
                             ForEach(m.cat.sources) { src in
                                 if let count = s.candidates[src.id] {
@@ -216,13 +185,19 @@ struct PreviewStatus:View {
                     .font(.callout).foregroundStyle(Color.muted)
             }
         }.fixedSize(horizontal:false,vertical:true)
-        .task(id:m.previewRevision) {
-            guard !m.demo else { return }
+        .task(id:"\(m.cat.current.id)-\(m.cat.current.revision)-\(m.previewRevision)") {
             failed = false
-            let items = m.all, cache = m.store.cache
+            summary = nil
+            let items = m.all
+            guard let cache = m.demo ? Bundle.main.resourceURL?.appendingPathComponent("Samples") : m.store.cache else {
+                failed = true
+                return
+            }
             let work = Task.detached(priority:.utility) { try PreviewSummary.read(assets:items,cache:cache) }
-            do { summary = try await withTaskCancellationHandler(operation:{ try await work.value },onCancel:{ work.cancel() }) }
-            catch { failed = true }
+            do {
+                let result = try await withTaskCancellationHandler(operation:{ try await work.value },onCancel:{ work.cancel() })
+                if !Task.isCancelled { summary = result }
+            } catch { if !Task.isCancelled { failed = true } }
         }
     }
     func row(_ label:String,_ value:Int,_ total:Int) -> some View {

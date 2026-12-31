@@ -19,7 +19,7 @@ plutil -replace CFBundleName -string 在册智能体验 "$app/Info.plist"
 plutil -replace CFBundleDisplayName -string 在册智能体验 "$app/Info.plist"
 plutil -remove CFBundleDocumentTypes "$app/Info.plist"
 plutil -remove UTExportedTypeDeclarations "$app/Info.plist"
-cp Samples/*.jpg "$app/Resources/Samples/"
+cp Samples/*.jpg Samples/*.mp4 "$app/Resources/Samples/"
 if [ -f build/KeptMark.png ]; then cp build/KeptMark.png "$app/Resources/"; fi
 if [ -f build/AppIcon.icns ]; then cp build/AppIcon.icns "$app/Resources/"; fi
 cp Samples.txt "$app/Resources/"

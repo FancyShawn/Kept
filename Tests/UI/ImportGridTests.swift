@@ -46,6 +46,30 @@ import SwiftUI
         demo.sample(model)
         precondition(demo.rows.count == 9 && demo.selected.count == 4)
         try await capture(demo,"demo")
+        precondition(demo.allocation != nil && demo.distribution?.unplaced.isEmpty == true)
+        model.chooseApplePhotos()
+        guard let sample = model.appleRequest?.newSource else { throw CatalogError("演示 Apple 照片入口不可用") }
+        model.appleRequest = nil
+        var catalog = model.cat
+        try catalog.mergeApplePhotos(sample)
+        try model.commit(catalog)
+        try model.openLibrary(true)
+        precondition(model.cat.appleSources.count == 1 && model.cat.appleSources[0].path.isEmpty)
+        let devices = StorageDeviceSection.sections(in:model.cat,disks:[],group:.local)
+        precondition(devices[0].rows.count == 2 && devices[0].rows.last?.isApplePhotos == true)
+        model.showPhotoSync()
+        precondition(model.appleRequest != nil)
+        model.appleRequest = nil
+        model.migrateApplePhotos(sample)
+        let migration = ImportFlow()
+        migration.sample(model)
+        precondition(migration.selected.count == 2)
+        migration.run(model)
+        precondition(migration.report?.finished.count == 2 && model.cat.appleSources.count == 1)
+        model.importing = false
+        try model.withdrawDirectory(sample.id)
+        precondition(model.cat.appleSources.isEmpty && model.all.contains(where:{ $0.id == "30" && !$0.appleControlled }))
+        print("PASS · demo Photos link, sync selection, migration through normal allocation and unlink")
 
         try model.openLibrary(false)
         try model.saveManagedStorage(keeping:[],adding:[],recentMonths:6,reserveBytes:0,years:3)
@@ -80,21 +104,27 @@ import SwiftUI
         precondition(model.all.count == 11 && !model.all.contains { $0.id == omitted.incoming.id })
         guard let toast = model.importNotice else { preconditionFailure("Missing import undo") }
         precondition(!model.importing && toast.count == 11 && toast.batchID == flow.batchID)
-        let toastHost = NSHostingView(rootView:ImportNoticeView(m:model,notice:toast)
-            .frame(width:360,height:88).background(Color.plane))
-        toastHost.sizingOptions = []
-        window.contentView = toastHost
-        toastHost.frame = NSRect(x:0,y:0,width:360,height:88)
-        window.orderBack(nil)
-        try await Task.sleep(for:.milliseconds(180))
-        let toRep = toastHost.bitmapImageRepForCachingDisplay(in:toastHost.bounds)!
-        toastHost.cacheDisplay(in:toastHost.bounds,to:toRep)
-        try toRep.representation(using:.png,properties:[:])!.write(to:output.appendingPathComponent("toast.png"))
-        window.contentView = nil
+        @MainActor func captureToast(_ notice:Model.ImportNotice,_ name:String) async throws {
+            let toastHost = NSHostingView(rootView:ImportNoticeView(m:model,notice:notice)
+                .frame(width:360,height:88).background(Color.plane))
+            toastHost.sizingOptions = []
+            window.contentView = toastHost
+            defer { window.contentView = nil }
+            toastHost.frame = NSRect(x:0,y:0,width:360,height:88)
+            window.orderBack(nil)
+            try await Task.sleep(for:.milliseconds(180))
+            let toRep = toastHost.bitmapImageRepForCachingDisplay(in:toastHost.bounds)!
+            toastHost.cacheDisplay(in:toastHost.bounds,to:toRep)
+            try toRep.representation(using:.png,properties:[:])!.write(to:output.appendingPathComponent(name+".png"))
+        }
+        precondition(!toast.restored)
+        try await captureToast(toast,"toast")
         model.toggleImported(toast)
         precondition(model.all.isEmpty && model.importNotice?.withdrawn == true)
+        try await captureToast(model.importNotice!,"toast-withdrawn")
         model.toggleImported(model.importNotice!)
-        precondition(model.all.count == 11 && model.importNotice?.withdrawn == false)
+        precondition(model.all.count == 11 && model.importNotice?.withdrawn == false && model.importNotice?.restored == true)
+        try await captureToast(model.importNotice!,"toast-restored")
         model.dismissImportNotice()
         precondition(model.importNotice == nil)
         print("PASS · success closes the import view and the notice undoes and restores the batch")

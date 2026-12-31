@@ -9,9 +9,9 @@ struct TrashHeader<Actions:View>:View {
 
     var body:some View {
         HStack(spacing:10) {
-            HStack(spacing:26) {
+            HStack(spacing:22) {
                 tab("回收站",m.trashCount,false)
-                tab("待清理",m.cat.current.pendingCleanup?.count ?? 0,true)
+                tab("外部副本待核对",m.cat.current.pendingCleanup?.count ?? 0,true)
             }
             Spacer(minLength:4)
             if !query.isEmpty || (pending ? m.cat.current.pendingCleanup != nil : m.trashCount > 0) {
@@ -20,31 +20,44 @@ struct TrashHeader<Actions:View>:View {
                     TextField(pending ? "搜索文件名或位置" : "搜索回收站",text:$query)
                         .textFieldStyle(.plain).focused(focus)
                     if query.isEmpty {
-                        Text("⌘F").font(.caption)
+                        Text("⌘F").font(KeptUI.caption)
                     } else {
                         Button { query = "" } label:{ Image(systemName:"xmark.circle.fill") }
                             .accessibilityLabel("清除搜索")
                     }
                 }.foregroundStyle(Color.muted).padding(.horizontal,11)
-                    .frame(minWidth:124,idealWidth:190,maxWidth:210).frame(height:34)
-                    .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                    .frame(minWidth:124,idealWidth:190,maxWidth:210).frame(height:KeptUI.controlHeight)
+                    .background(Color.surface,in:RoundedRectangle(cornerRadius:KeptUI.controlRadius))
+                    .overlay {
+                        if focus.wrappedValue {
+                            RoundedRectangle(cornerRadius:KeptUI.controlRadius).strokeBorder(Color.accentInk)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .background { Button("") { focus.wrappedValue = true }.keyboardShortcut("f").opacity(0) }
             }
             actions()
-        }.frame(height:66).overlay(alignment:.bottom) { Divider() }.padding(.top,20)
+        }.frame(height:48).overlay(alignment:.bottom) { Divider() }.padding(.top,28)
+        if pending && m.cat.current.pendingCleanup != nil {
+            Text("请逐个核对其他位置的副本，再决定是否保留。关闭提醒不会删除文件。")
+                .font(KeptUI.body).foregroundStyle(Color.muted).padding(.top,12)
+        } else if !pending && m.trashCount > m.appleTrash.count {
+            Text("移入回收站后仍保留原件，恢复后可在图库中查看。")
+                .font(KeptUI.body).foregroundStyle(Color.muted).padding(.top,12)
+        }
     }
 
     private func tab(_ title:String,_ count:Int,_ isPending:Bool) -> some View {
         let active = pending == isPending
         return Button { pending = isPending } label:{
             HStack(alignment:.firstTextBaseline,spacing:8) {
-                Text(title).font(.system(size:21,weight:active ? .bold : .medium))
+                Text(title).font(.system(size:17,weight:active ? .semibold : .medium))
                     .foregroundStyle(active ? Color.ink : Color.muted)
                 Text("\(count)").font(.system(size:14,weight:.medium)).monospacedDigit()
-                    .foregroundStyle(active ? Color.accentInk : Color.muted)
-            }.fixedSize().frame(height:66)
+                    .foregroundStyle(Color.muted)
+            }.fixedSize().frame(height:48)
                 .overlay(alignment:.bottom) {
-                    if active { Capsule().fill(Color.accentInk).frame(height:3) }
+                    if active { Capsule().fill(Color.accentInk).frame(height:2) }
                 }.contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
     }
@@ -55,30 +68,28 @@ struct TrashFilters:View {
     let filtered:Bool
     var body:some View {
         Menu {
-            Picker("显示方式",selection:$m.grid) {
+            MenuChoices("显示方式",selection:$m.grid) {
                 Label("网格",systemImage:"square.grid.2x2").tag(true)
                 Label("列表",systemImage:"list.bullet").tag(false)
-            }.pickerStyle(.inline).labelsHidden()
+            }
             Divider()
-            Picker("类型",selection:$m.kind) {
+            MenuChoices("类型",selection:$m.kind) {
                 ForEach(Kind.allCases,id:\.self) { kind in Text(kind.rawValue).tag(kind) }
-            }.pickerStyle(.inline).labelsHidden()
-            Picker("存储位置",selection:$m.sourceID) {
+            }
+            MenuChoices("存储位置",selection:$m.sourceID,nested:true) {
                 Text("全部位置").tag(nil as String?)
                 ForEach(m.cat.sources) { source in
                     Label(source.name,systemImage:source.symbol).tag(Optional(source.id))
                 }
             }
-            Picker("拍摄年份",selection:$m.year) {
+            MenuChoices("拍摄年份",selection:$m.year,nested:true) {
                 Text("全部年份").tag(0)
                 let years = Set(m.all.filter { $0.deleted != nil }.map { $0.year == 0 ? -1 : $0.year })
                 ForEach(years.sorted(by:>),id:\.self) { year in Text(captureYearTitle(year)).tag(year) }
             }
         } label:{
-            Image(systemName:filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                .font(.system(size:18)).foregroundStyle(filtered ? Color.accentInk : Color.muted)
-                .frame(width:34,height:34).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            Image(systemName:"slider.horizontal.3")
+        }.menuStyle(.button).buttonStyle(IconActionStyle(selected:filtered)).menuIndicator(.hidden)
             .accessibilityLabel("筛选与显示方式").help("筛选与显示方式")
     }
 }
@@ -116,19 +127,25 @@ struct TrashSelectionBar:View {
 
     var body:some View {
         let ids = Set(items.map(\.id))
-        HStack(spacing:14) {
+        HStack(spacing:12) {
             if items.count == 1, let item = items.first {
-                Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium).help(item.name)
+                    summary
+                }
                 Button { preview(item) } label:{ Image(systemName:"eye") }
-                    .help("预览").accessibilityLabel("预览")
+                    .buttonStyle(IconActionStyle()).help("预览").accessibilityLabel("预览")
                 Button { details.toggle() } label:{ Image(systemName:"info.circle") }
-                    .help("素材详情").accessibilityLabel("素材详情")
+                    .buttonStyle(IconActionStyle(selected:details)).help("素材详情").accessibilityLabel("素材详情")
                     .popover(isPresented:$details,arrowEdge:.top) {
                         Inspector(m:m,a:item).frame(height:520).buttonStyle(.plain)
                     }
                     .onChange(of:m.panel) { _,_ in details = false }
             } else {
-                Text(items.isEmpty ? "选择要处理的素材" : "已选 \(items.count) 项").fontWeight(.medium)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(items.isEmpty ? "选择要处理的素材" : "已选 \(items.count) 项").fontWeight(.medium).monospacedDigit()
+                    if !items.isEmpty { summary }
+                }
             }
             if selecting {
                 Button(items.count == total ? "取消全选" : "全选",action:items.count == total ? invert : selectAll)
@@ -139,16 +156,21 @@ struct TrashSelectionBar:View {
             if !items.isEmpty {
                 Button { m.reviewTrash(ids) } label:{
                     Text(m.demo ? "模拟彻底删除…" : "彻底删除…")
-                }.foregroundStyle(Color.dangerInk)
+                }.buttonStyle(ActionStyle(danger:true)).fixedSize()
                 Button { m.mark(ids,restoring:true) } label:{
-                    Label("恢复",systemImage:"arrow.uturn.backward").frame(minWidth:70)
-                }.buttonStyle(ActionStyle(primary:true))
+                    Label("恢复 \(items.count) 项",systemImage:"arrow.uturn.backward").frame(minWidth:70)
+                }.buttonStyle(ActionStyle(primary:true)).fixedSize()
             }
             Button(action:dismiss) {
-                Image(systemName:"xmark").foregroundStyle(Color.muted)
-                    .frame(width:24,height:32).contentShape(Rectangle())
-            }.help("取消选择 (Esc)").accessibilityLabel("取消选择").keyboardShortcut(.cancelAction)
+                Image(systemName:"xmark")
+            }.buttonStyle(IconActionStyle()).help("取消选择 (Esc)").accessibilityLabel("取消选择").keyboardShortcut(.cancelAction)
         }.frame(height:68).disabled(m.importWorking)
+    }
+    private var summary:some View {
+        let count = items.reduce(0) { $0+$1.files.count }
+        let bytes = items.reduce(Int64(0)) { $0+$1.bytes }
+        return Text("\(count) 个文件 · "+sizeText(bytes)).font(KeptUI.caption)
+            .foregroundStyle(Color.muted).monospacedDigit().lineLimit(1)
     }
 }
 
@@ -174,7 +196,7 @@ struct AppleTrashList:View {
             if expanded || fillsSpace {
                 Text("请在「照片」中恢复或删除，再从「导入」菜单同步图库。在册不会清空这些项目。")
                     .font(.callout).foregroundStyle(Color.muted).padding(.bottom,12)
-                ScrollView {
+                KeptScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(rows) { row in
                             HStack(spacing:12) {

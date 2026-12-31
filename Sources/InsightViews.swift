@@ -7,18 +7,6 @@ struct InsightControls:View {
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:8) {
-                ForEach(SmartPage.allCases,id:\.self) { page in
-                    let on = page == m.smartPage
-                    Button { m.smartPage = page } label:{
-                        Text(page.rawValue)
-                            .font(.system(size:14,weight:.medium))
-                            .foregroundStyle(on ? Color.accentInk : Color.muted)
-                            .padding(.horizontal,15).frame(height:34)
-                            .background(on ? Color.accentInk.opacity(0.12) : Color.clear,in:Capsule())
-                            .contentShape(Capsule())
-                    }.buttonStyle(.plain)
-                }
-                Spacer()
                 if let count = progress.done {
                     ProgressView().controlSize(.small)
                     Text("深入分析 \(count) / \(m.all.filter { $0.deleted == nil }.count)").monospacedDigit().foregroundStyle(Color.muted)
@@ -33,17 +21,6 @@ struct InsightControls:View {
                     }.buttonStyle(ActionStyle()).disabled(m.busy || m.importWorking || m.all.allSatisfy { $0.deleted != nil })
                 }
             }
-            if m.smartPage == .cleanup {
-                Text("只勾选当前筛选结果。推荐会跳过收藏、项目和未核实第二份副本的素材。")
-                    .font(.callout).foregroundStyle(Color.muted)
-            } else if m.insights.finished {
-                let n = m.insights.entries.values.filter(\.previewOnly).count
-                Text("本次已分析 \(m.insights.entries.count) 项 · \(n) 项仅有预览 · \(m.insights.unavailable) 项不可用。可在全部素材中搜图片文字和相机型号。")
-                    .font(.callout).foregroundStyle(Color.muted)
-            } else if progress.done == nil {
-                Text("自动整理本机预览。深入分析可识别图片文字、相似面孔、拍摄地点和重复视频。")
-                    .font(.callout).foregroundStyle(Color.muted)
-            }
         }
         .alert("在这台 Mac 上深入分析？",isPresented:$confirming) {
             Button("取消",role:.cancel) {}
@@ -56,7 +33,8 @@ struct InsightControls:View {
 
 struct InsightRows:View {
     @ObservedObject var m:Model
-    @State private var expanded = Set<String>()
+    let navigation:BrowserNavigation
+    private var expanded:Set<String> { navigation.expandedSections }
     var body:some View {
         let rows = SmartCollections(items:m.all,photos:m.photoIndex,index:m.insights,page:m.smartPage,category:m.category).rows
         let sections = rows.reduce(into:[String]()) { if !$0.contains($1.section) { $0.append($1.section) } }
@@ -69,38 +47,55 @@ struct InsightRows:View {
             let list = groups[section] ?? []
             let open = expanded.contains(section)
             HStack {
-                Text(section).font(.system(size:18,weight:.semibold))
+                Text(section).font(KeptUI.section)
+                Text("\(list.count) 组").font(KeptUI.caption).monospacedDigit().foregroundStyle(Color.muted)
                 Spacer()
-                if list.count > 4 {
-                    Button(open ? "收起" : "查看全部 \(list.count) 组") {
-                        if open { expanded.remove(section) } else { expanded.insert(section) }
+                if list.count > 3 {
+                    Button(open ? "收起" : "查看全部") {
+                        if open { navigation.expandedSections.remove(section) } else { navigation.expandedSections.insert(section) }
                     }.foregroundStyle(Color.accentInk)
                 }
-            }.padding(.top,8)
-            if section == "拍摄地点" {
-                CapturePlot(rows:list) { m.showCollection($0) }
+            }.padding(.top,8).id(section)
+            if section == "回忆" {
+                Text("每月优先选一张收藏或画面清晰的照片。").font(KeptUI.caption).foregroundStyle(Color.muted)
             }
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:324),spacing:12)],spacing:10) {
-                ForEach(list.prefix(open ? list.count : 4)) { row in
-                    Button { m.showCollection(row) } label:{
-                        HStack(spacing:12) {
+            if section == "拍摄地点" {
+                CapturePlot(rows:list) { openCollection($0) }
+            }
+            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:12),count:3),spacing:12) {
+                ForEach(list.prefix(open ? list.count : 3)) { row in
+                    Button { openCollection(row) } label:{
+                        HStack(spacing:11) {
                             if let cover = row.items.first {
                                 MediaFrame(asset:cover,store:m.store,revision:m.previewRevision)
-                                    .frame(width:70,height:64).clipShape(RoundedRectangle(cornerRadius:8))
+                                    .frame(width:66,height:60).clipShape(RoundedRectangle(cornerRadius:KeptUI.photoRadius))
                             }
-                            VStack(alignment:.leading,spacing:4) {
-                                Text(row.title).font(.headline).lineLimit(1)
-                                Text("\(row.items.count) 项 · "+sizeText(row.bytes))
-                                    .font(.callout).foregroundStyle(Color.muted)
-                                Text(row.reason).font(.caption).foregroundStyle(Color.muted).lineLimit(1)
+                            VStack(alignment:.leading,spacing:5) {
+                                Text(row.title).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                                let place = row.section == "拍摄事件" ? row.items.first?.place ?? "" : ""
+                                Text((place.isEmpty ? "" : place+" · ")+"\(row.items.count) 项")
+                                    .lineLimit(1).font(KeptUI.caption).foregroundStyle(Color.muted)
                             }.frame(maxWidth:.infinity,alignment:.leading)
                             Image(systemName:"chevron.right").font(.caption).foregroundStyle(Color.muted)
-                        }.padding(12).background(Color.shelf,in:RoundedRectangle(cornerRadius:12))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(row.reason)
+                        }.padding(11).contentShape(Rectangle())
+                    }.buttonStyle(DiscoveryCardStyle())
+                        .accessibilityLabel("\(row.title)，\(row.items.count) 项").help(row.reason+" · "+sizeText(row.bytes))
                 }
             }
         }
+    }
+
+    private func openCollection(_ row:SmartCollection) {
+        navigation.discoveryAnchor = row.section
+        m.showCollection(row)
+    }
+}
+
+private struct DiscoveryCardStyle:ButtonStyle {
+    @State private var hover = false
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label.background(hover ? Color.edge : Color.panelFill,in:RoundedRectangle(cornerRadius:KeptUI.panelRadius))
+            .opacity(configuration.isPressed ? 0.7 : 1).onHover { hover = $0 }
     }
 }
 

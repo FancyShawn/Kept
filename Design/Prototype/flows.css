@@ -1,0 +1,112 @@
+.fl-page .head { flex:none }
+.fl-route { padding:15px 19px; gap:14px; max-width:100% }
+.fl-route svg { color:var(--muted) }
+.fl-route > svg:nth-of-type(2) { margin-right:12px }
+.fl-route .grow { max-width:205px }
+.fl-free { margin-left:auto }
+.fl-section { margin:23px 0 12px }
+.fl-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:20px 14px }
+.fl-tile { min-width:0; position:relative }
+.fl-photo { display:block; width:100%; aspect-ratio:1.36; overflow:hidden; position:relative; border-radius:8px; background:var(--panel) }
+.fl-photo::after { content:""; position:absolute; inset:0; border-radius:inherit; box-shadow:inset 0 0 0 1px var(--line) }
+.fl-photo:hover::after { box-shadow:inset 0 0 0 1px var(--muted) }
+.fl-photo[aria-pressed=true]::after { box-shadow:inset 0 0 0 2px var(--accent) }
+.fl-image { width:100%; height:100%; object-fit:cover }
+.fl-recover + .fl-grid .fl-photo { aspect-ratio:1.1 }
+.fl-recover + .fl-grid .fl-image { object-fit:contain }
+.fl-mark, .fl-zoom { position:absolute; display:grid; place-items:center; border-radius:50%; color:#fff }
+.fl-mark { width:21px; height:21px; right:9px; bottom:9px; box-shadow:inset 0 0 0 1.5px #fff,0 1px 4px #0004; background:#10101050 }
+.fl-photo[aria-pressed=true] .fl-mark { background:var(--accent); color:var(--on-accent); box-shadow:0 1px 4px #0004 }
+.fl-mark svg { stroke-width:3 }
+.fl-zoom { width:29px; height:29px; top:8px; right:8px; background:#111a; opacity:0; transition:opacity .14s }
+.fl-tile:hover .fl-zoom, .fl-tile:focus-within .fl-zoom { opacity:1 }
+.fl-zoom:hover { background:#111d }
+.fl-caption { justify-content:space-between; margin-top:7px; width:100%; font-weight:500 }
+.fl-caption span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.fl-caption span:last-child { flex:none; font-weight:400 }
+.fl-caption:hover span:first-child { color:var(--accent) }
+.fl-skipped { margin-top:22px; border-top:1px solid var(--line) }
+.fl-skipped summary { cursor:pointer; padding:14px 0 4px; font-weight:500 }
+.fl-skipped summary:hover { color:var(--accent) }
+.fl-skipped summary .sub { display:inline-block; margin-left:12px; font-weight:400 }
+.fl-skipped .fl-grid { margin-top:12px }
+.fl-skipped .fl-photo { aspect-ratio:1.7 }
+.fl-notes:not(:empty) { margin:0 var(--margin) }
+.fl-notes > .row { margin-bottom:14px; padding:13px 16px; border-radius:11px; background:var(--panel) }
+.fl-notes > .row + .row { margin-top:-7px }
+.fl-notes .grow { min-width:min(228px,100%) }
+.fl-notes .sub { margin-top:2px }
+.fl-total { font-weight:500; gap:6px 16px }
+.fl-page .foot { flex:none }
+
+.fl-thumb { width:43px; height:43px; border-radius:6px; object-fit:cover; flex:none }
+.fl-full { width:100%; max-height:50vh; object-fit:contain; background:var(--preview); border-radius:9px }
+.fl-film { display:flex; gap:6px }
+.fl-film .fl-thumb { flex:1; min-width:0; height:clamp(62px,10vh,96px); max-width:136px }
+.fl-line { padding:10px 0 }
+.fl-line + .fl-line { border-top:1px solid var(--line) }
+.fl-line > span:last-child { text-align:right }
+.fl-summary { margin:10px 0 16px }
+.fl-summary .fl-line { align-items:baseline }
+.fl-summary .fl-line > span:first-child { flex:none }
+.fl-history { display:flex; flex-wrap:wrap; gap:12px 18px; align-items:center; padding:22px 0; border-bottom:1px solid var(--line) }
+.fl-history p { margin-top:2px }
+.fl-history .grow { min-width:180px }
+.fl-stack { position:relative; flex:none; width:84px; height:64px }
+.fl-stack .fl-thumb { position:absolute; right:0; top:0; width:72px; height:55px; border:2px solid var(--bg); border-radius:8px; transition:transform .15s }
+.fl-stack .fl-thumb:nth-last-child(2) { right:5px; top:4px }
+.fl-stack .fl-thumb:last-child { right:10px; top:8px }
+.fl-stack:hover .fl-thumb:last-child { transform:translate(-2px,2px) }
+.fl-batch-controls { margin-left:auto }
+.fl-batch-controls .btn:not(.ghost) { min-width:90px }
+.fl-empty { display:flex; flex-direction:column; align-items:center; text-align:center; margin:clamp(32px,15vh,150px) auto 20px; gap:8px; max-width:400px }
+.fl-empty svg { color:var(--muted); margin-bottom:7px }
+.fl-empty button { margin-top:10px }
+.fl-empty button svg { margin-bottom:0 }
+
+.fl-tabs { display:flex; align-items:center; gap:22px }
+.fl-tabs button { font-size:17px; font-weight:550; letter-spacing:-.3px; color:var(--muted); min-height:33px; position:relative }
+.fl-tabs button:hover, .fl-tabs button[aria-pressed=true] { color:var(--ink) }
+.fl-tabs button span { color:var(--muted); font-size:14px; font-weight:500 }
+.fl-tabs button[aria-pressed=true]::after { content:""; height:2px; background:var(--accent); border-radius:2px; position:absolute; inset:auto 0 -5px }
+#fl-query { max-width:210px }
+.fl-recover { margin:4px 0 17px }
+.fl-copy { padding:18px 0; border-bottom:1px solid var(--line) }
+.fl-copy > button { width:100%; text-align:left; gap:14px }
+.fl-copy > button:hover .muted, .fl-copy > button:hover svg { color:var(--accent) }
+.fl-copy > button .fl-thumb { width:55px; height:55px }
+.fl-copy strong { font-size:14px }
+.fl-location { margin:13px 0 0 69px; padding:17px 20px }
+.fl-location strong { font-size:13px }
+.fl-path { overflow-wrap:anywhere; margin:7px 0 2px; color:var(--muted); user-select:text }
+.fl-copy-actions { margin-top:15px; border-top:1px solid var(--line); padding-top:15px }
+.fl-copy-actions .grow { min-width:min(220px,100%) }
+.fl-copy-actions p { margin-top:2px }
+.fl-confirm { cursor:pointer; margin-top:21px; font-weight:500 }
+@media (hover:none) { .fl-zoom { opacity:1 } }
+@media (max-width:720px) {
+  .fl-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .fl-free { display:none }
+  .fl-route { padding:13px; gap:9px }
+  .fl-route > svg:nth-of-type(2) { margin-right:0 }
+  .fl-location { margin-left:0 }
+  .fl-location .grow { flex-basis:100% }
+  .fl-total { flex-basis:100% }
+}
+@media (max-width:550px) {
+  .fl-tabs { gap:16px }
+  .fl-tabs button { font-size:16px }
+  #fl-query { max-width:none; margin-top:8px }
+  .fl-route .grow { max-width:none }
+  .fl-grid { gap:14px 10px }
+  .fl-notes > .row { padding:9px 12px; gap:6px }
+  .fl-notes .grow { flex-basis:100% }
+  .fl-page .foot { justify-content:flex-end; padding-block:10px }
+  .fl-page .foot .grow { flex-basis:100% }
+  .fl-page .foot > .btn { font-size:12px }
+  .fl-recover .grow { min-width:200px }
+  .fl-location { padding:14px }
+  .fl-history { padding:16px 0 }
+  .fl-history .grow { min-width:166px }
+  .fl-batch-controls { flex-basis:100%; justify-content:flex-end }
+}

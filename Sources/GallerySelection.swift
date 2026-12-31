@@ -9,14 +9,14 @@ struct GallerySelectionInspector:View {
 
     private var allStarred:Bool { items.allSatisfy(\.favorite) }
     var body:some View {
-        VStack(alignment:.leading,spacing:16) {
+        VStack(alignment:.leading,spacing:10) {
             HStack {
-                Text("已选 \(items.count) 项").font(.system(size:16,weight:.semibold))
+                Text("已选 \(items.count) 项").font(KeptUI.section).monospacedDigit()
                 Spacer()
                 if !items.isEmpty {
                     Text(sizeText(items.reduce(0) { $0 + $1.bytes })).foregroundStyle(Color.muted)
                 }
-            }.padding(.top,41)
+            }.frame(height:KeptUI.controlHeight).padding(.top,KeptUI.browserTop)
             if items.isEmpty {
                 Spacer()
                 VStack(spacing:12) {
@@ -31,7 +31,7 @@ struct GallerySelectionInspector:View {
                     ForEach(items.prefix(3)) { item in
                         Button { preview(item) } label:{
                             MediaFrame(asset:item,store:m.store,fit:m.section.showWholeImage,revision:m.previewRevision)
-                                .frame(height:items.count == 1 ? 144 : 76)
+                                .frame(height:items.count == 1 ? 110 : 76)
                                 .clipShape(RoundedRectangle(cornerRadius:7))
                                 .contentShape(Rectangle())
                         }.help("预览「\(item.stem)」")
@@ -52,13 +52,24 @@ struct GallerySelectionInspector:View {
                     Label(allStarred ? "取消收藏" : "加入收藏",systemImage:allStarred ? "heart.slash" : "heart")
                         .frame(maxWidth:.infinity)
                 }.buttonStyle(ActionStyle())
-                BatchProjectMenus(m:m,selection:selection,create:create)
-                    .menuStyle(.borderlessButton).padding(.horizontal,13).frame(height:34)
-                    .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                Button { m.openExport(selection.ids) } label:{
+                    Label("导出所选原片…",systemImage:"square.and.arrow.up").frame(maxWidth:.infinity)
+                }.buttonStyle(ActionStyle())
+                ChoiceMenu(label:"设置相册",value:"设置相册",icon:"folder",tint:.accentInk,presentation:.field) {
+                    BatchProjectItems(m:m,selection:selection,create:create)
+                }.help("可加入多本相册，移出只影响所选相册")
                 if items.allSatisfy({ $0.kind == .photo }) {
-                    CategoryMenu(m:m,ids:selection.ids)
-                        .menuStyle(.borderlessButton).padding(.horizontal,13).frame(height:34)
-                        .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                    CategoryMenu(m:m,ids:selection.ids,presentation:.field)
+                }
+                ChoiceMenu(label:"校正时间或关联版本",value:"时间与版本",icon:"clock",tint:.accentInk,presentation:.field) {
+                    Button("调整拍摄时间…") { m.openReview(.time(items,suggestions:false)) }
+                    if items.count == 2, items.allSatisfy({ $0.kind != .video }) {
+                        Button("关联为不同版本…") {
+                            let existing = m.relations.related[items[0].id]?.first { $0.id == selection.ids }
+                            let pair = VersionMatch(source:items[0].id,variant:items[1].id,reason:"手动选择 · 请指定原图")
+                            m.openReview(.versions([existing ?? pair]))
+                        }
+                    }
                 }
                 Spacer()
                 if items.contains(where:\.appleControlled) {
@@ -72,7 +83,7 @@ struct GallerySelectionInspector:View {
                     }.buttonStyle(ActionStyle(danger:true)).help("移入回收站 (⌘⌫)")
                 }
             }
-        }.padding(.horizontal,19).padding(.bottom,18).frame(width:281).background(Color.shelf)
+        }.padding(.horizontal,19).padding(.bottom,18).frame(width:KeptUI.inspectorWidth).background(Color.shelf)
             .disabled(m.busy || m.importWorking)
     }
 }

@@ -40,10 +40,13 @@ struct PreviewMounts {
               volume.local else { return false }
         return !lower.hasPrefix("/volumes/") || volume.key.hasPrefix("/volumes/")
     }
-    func regularFile(_ path:String) -> stat? {
+    static func physicalPath(_ path:String) -> String {
         // NSURL standardizes /private/var back to the system's /var alias.
         // Expand only these fixed macOS roots, never resolve arbitrary links.
-        let physical = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private"+path : path
+        path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private"+path : path
+    }
+    func regularFile(_ path:String) -> stat? {
+        let physical = Self.physicalPath(path)
         guard allows(path), allows(physical) else { return nil }
         var current = "", info = stat()
         for part in physical.split(separator:"/") {

@@ -15,6 +15,34 @@ import AppKit
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { true }
 
+    // Reading evidence must work from the saved index alone. In particular,
+    // opening a personal catalog resets connection flags without invalidating
+    // the last verified contents and without mounting the configured shares.
+    private func checkEvidence(_ catalog:Catalog) throws {
+        for sample in [true,false] {
+            var fixture = catalog
+            fixture.demo = sample
+            if !sample { fixture.resetConnections() }
+            guard let item = fixture.assets().first(where:{ $0.stem == "IMG_8464" }) else {
+                throw CatalogError("缺少实况照片样例")
+            }
+            let rows = item.locations.map { LocationEvidence($0,asset:item,catalog:fixture,disks:[]) }
+            guard let nas = rows.first(where:{ $0.location.source.medium == .network }),
+                  nas.state == .incomplete("实况视频"), nas.missing.map(\.ext) == ["MOV"],
+                  nas.result(nas.missing[0]) == "未找到",
+                  let guide = CompanionRepair(target:nas,among:rows),
+                  guide.destination.hasSuffix("IMG_8464.MOV"),
+                  guide.from.source.medium == .mac else { throw CatalogError("未按校验记录列出实况视频缺口") }
+            var conflict = item
+            conflict.conflict = true
+            let uncertain = LocationEvidence(nas.location,asset:conflict,catalog:fixture,disks:[])
+            guard uncertain.state == .conflict, CompanionRepair(target:uncertain,among:rows) == nil else {
+                throw CatalogError("冲突文件不应给出补齐路径")
+            }
+        }
+        print("PASS · per-file evidence after reopening both profiles, missing MOV and conflict")
+    }
+
     func applicationDidFinishLaunching(_ notification:Notification) {
         let verifying = CommandLine.arguments.contains("--verify")
         let fm = FileManager.default
@@ -22,7 +50,11 @@ import AppKit
             fm.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Kept-SmartPreview")
         do {
             let store = try Storage(root:root)
-            if verifying { try store.save(Catalog.example(year:2026)) }
+            if verifying {
+                let fixture = Catalog.example(year:2026)
+                try checkEvidence(fixture)
+                try store.save(fixture)
+            }
             let model = try Model(store,sample:true)
             model.go(.smart)
             let app = NSApplication.shared
@@ -72,6 +104,16 @@ import AppKit
                         let cleanup = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
                         host.cacheDisplay(in:host.bounds,to:cleanup)
                         try cleanup.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/insights-cleanup.png"))
+                        @MainActor func click(_ x:CGFloat,_ y:CGFloat) async throws {
+                            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                                guard let event = NSEvent.mouseEvent(with:type,location:CGPoint(x:x,y:y),modifierFlags:[],
+                                    timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                                    context:nil,eventNumber:1,clickCount:1,pressure:1) else { throw CatalogError("未能构造鼠标事件") }
+                                window.sendEvent(event)
+                            }
+                            try await Task.sleep(for:.milliseconds(220))
+                            host.layoutSubtreeIfNeeded()
+                        }
                         let index = model.photoIndex
                         print("Analyzed",index.photos.count,"groups",index.groups,"missing",index.missing,"failed",index.failed)
                         for group in index.groups {
@@ -88,6 +130,149 @@ import AppKit
                               Set(["0","3","14","6"]).isSubset(of:index.groups.compactMap(\.first)),
                               let tag = index.photos["0"]?.tags.first else { throw CatalogError("分析或推荐结果不符") }
                         guard let pick = sets.first(where:\.unpicked)?.items.first else { throw CatalogError("缺少待选片组") }
+                        let plan = model.cleanupPlan
+                        let comparisons = plan.rows(.similar,filter:nil)
+                        var choice = CleanupSelection()
+                        choice.recommend(comparisons)
+                        let checked = choice.selected(comparisons)
+                        let estimate = CleanupEstimate(items:model.visible.filter { checked.contains($0.id) },demo:true)
+                        print("Cleanup",CleanupTopic.allCases.map { ($0.title,plan.rows($0,filter:nil).count) },
+                              "suggested",checked.sorted(),"Mac",estimate.macBytes,"disk",estimate.diskBytes)
+                        guard comparisons.count == 19, checked.count >= 6, plan.preservesCopies(checked),
+                              plan.rows(.temporary,filter:"截图").count == 4, plan.rows(.temporary,filter:"表情包").count == 4,
+                              plan.rows(.quality,filter:nil).contains(where:{ $0.ids.contains("52") }),
+                              plan.rows(.video,filter:nil).count == 1, !plan.rows(.space,filter:"大文件").isEmpty,
+                              checked.isDisjoint(with:plan.protection.keys), estimate.bytes > 0 else {
+                            throw CatalogError("智能清理演示分类或保护规则不符")
+                        }
+                        @MainActor func confirmCleanup(_ response:NSApplication.ModalResponse) async throws {
+                            var presented = false
+                            let timer = Timer(timeInterval:0.1,repeats:true) { _ in
+                                MainActor.assumeIsolated {
+                                    if app.modalWindow != nil {
+                                        presented = true
+                                        app.stopModal(withCode:response)
+                                    }
+                                }
+                            }
+                            RunLoop.main.add(timer,forMode:.modalPanel)
+                            defer { timer.invalidate() }
+                            try await click(size.width-70,33)
+                            guard presented else { throw CatalogError("未弹出智能清理确认") }
+                        }
+                        @MainActor func settleGroup() async throws {
+                            for _ in 0..<300 {
+                                try await Task.sleep(for:.milliseconds(100))
+                                if model.photoIndex.groups == index.groups { break }
+                            }
+                            guard model.photoIndex.groups == index.groups else { throw CatalogError("恢复后相似组未更新") }
+                            try await Task.sleep(for:.milliseconds(350))
+                        }
+                        @MainActor func captureGroup(_ name:String) async throws {
+                            try await Task.sleep(for:.milliseconds(350))
+                            host.layoutSubtreeIfNeeded()
+                            let frame = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
+                            host.cacheDisplay(in:host.bounds,to:frame)
+                            try frame.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/"+name+".png"))
+                        }
+                        window.appearance = NSAppearance(named:.darkAqua)
+                        window.setContentSize(NSSize(width:1050,height:660))
+                        try await captureGroup("cleanup-narrow-dark")
+                        window.appearance = NSAppearance(named:.aqua)
+                        try await captureGroup("cleanup-narrow-light")
+                        window.setContentSize(size)
+                        try await captureGroup("cleanup-light")
+                        @MainActor func canvases(_ view:NSView) -> [PreviewCanvas] {
+                            if let photo = view as? PreviewCanvas { return [photo] }
+                            return view.subviews.flatMap { canvases($0) }
+                        }
+                        let pair = canvases(host).filter { $0.image != nil }
+                        guard pair.count > 1, pair[0].control === pair[1].control else { throw CatalogError("缺少联动预览") }
+                        let focus = CGPoint(x:pair[0].bounds.midX+20,y:pair[0].bounds.midY)
+                        pair[0].zoom(to:2,at:focus)
+                        guard pair[1].control.scale == 2,
+                              abs(pair[1].imageRect.midX-pair[1].bounds.midX) > 1 else {
+                            throw CatalogError("同步缩放没有保留比较焦点")
+                        }
+                        pair[0].control.set(1)
+                        print("PASS · synchronized zoom and shared comparison focus")
+                        let first = comparisons[0]
+                        @MainActor func more(_ title:String) async throws {
+                            var invoked = false
+                            let token = NotificationCenter.default.addObserver(forName:NSMenu.didBeginTrackingNotification,object:nil,queue:.main) { note in
+                                MainActor.assumeIsolated {
+                                    guard let menu = note.object as? NSMenu else { return }
+                                    RunLoop.main.perform(inModes:[.eventTracking,.default]) {
+                                        menu.cancelTracking()
+                                        if let index = menu.items.firstIndex(where:{ $0.title == title }) {
+                                            menu.performActionForItem(at:index)
+                                            invoked = true
+                                        }
+                                    }
+                                }
+                            }
+                            defer { NotificationCenter.default.removeObserver(token) }
+                            try await click(size.width-325,33)
+                            try await Task.sleep(for:.milliseconds(500))
+                            guard invoked else { throw CatalogError("未能点击"+title) }
+                        }
+                        let initialRevision = model.cat.current.revision
+                        try await more("稍后处理")
+                        guard model.cat.current.revision == initialRevision else { throw CatalogError("稍后处理不应写入图库") }
+                        try await more("全部保留")
+                        guard model.cat.deleted.isEmpty, model.cleanupPlan.ignored[.similar]?.first?.ids == comparisons[1].ids else {
+                            throw CatalogError("跳过后未保留正确的下一组")
+                        }
+                        model.setIgnored(comparisons[1].ids,topic:.similar,ignored:false)
+                        model.smartPage = .discover
+                        try await Task.sleep(for:.milliseconds(350))
+                        model.smartPage = .cleanup
+                        try await Task.sleep(for:.milliseconds(400))
+                        try await click(size.width-68,154)
+                        try await captureGroup("cleanup-changed")
+                        let removed = first.ids.subtracting([first.items[1].id])
+                        print("PASS · defer without writes, keep all, restore and change keeper")
+                        let beforeGroup = model.cat.current.revision
+                        try await confirmCleanup(.alertSecondButtonReturn)
+                        guard model.cat.deleted.isEmpty, model.cat.current.revision == beforeGroup else {
+                            throw CatalogError("取消逐组选片改变了演示库")
+                        }
+                        try await confirmCleanup(.alertFirstButtonReturn)
+                        guard Set(model.cat.deleted.keys) == removed, model.cat.current.revision == beforeGroup+1 else {
+                            throw CatalogError("逐组选片未保留指定照片")
+                        }
+                        try await captureGroup("cleanup-next")
+                        model.go(.trash)
+                        model.mark(removed,restoring:true)
+                        try await Task.sleep(for:.milliseconds(300))
+                        model.go(.smart)
+                        try await settleGroup()
+                        print("PASS · one-group confirmation, cancel, keep one, restore and return")
+                        let revision = model.cat.current.revision
+                        try await click(size.width-398,33)
+                        try await click(size.width-315,33)
+                        let selectedFrame = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
+                        host.cacheDisplay(in:host.bounds,to:selectedFrame)
+                        try selectedFrame.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/cleanup-selected.png"))
+                        try await confirmCleanup(.alertSecondButtonReturn)
+                        guard model.cat.deleted.isEmpty, model.cat.current.revision == revision else {
+                            throw CatalogError("取消清理改变了演示库")
+                        }
+                        try await confirmCleanup(.alertFirstButtonReturn)
+                        model.go(.trash)
+                        guard Set(model.visible.map(\.id)) == checked, model.cat.current.revision == revision+1,
+                              try TrashPlan(checked,in:model.cat).bytes == estimate.bytes else {
+                            throw CatalogError("确认清理范围或预估空间与回收站不符")
+                        }
+                        model.mark(checked,restoring:true)
+                        guard try store.load(true)?.deleted.isEmpty == true else { throw CatalogError("清理后恢复未持久化") }
+                        model.go(.smart)
+                        for _ in 0..<300 {
+                            try await Task.sleep(for:.milliseconds(100))
+                            if model.photoIndex.groups == index.groups { break }
+                        }
+                        guard model.photoIndex.groups == index.groups else { throw CatalogError("恢复后相似组未更新") }
+                        print("PASS · smart cleanup, protected matches, cancel, batch trash, space estimate and persisted restore")
                         model.toggleStar(pick)
                         let freshAssets = Dictionary(uniqueKeysWithValues:model.visible.map { ($0.id,$0) })
                         let remaining = index.groups.compactMap { ids in PhotoComparison(ids.compactMap { freshAssets[$0] },index:index) }
@@ -172,6 +357,38 @@ import AppKit
                         guard !model.cat.current.suppressedIDs.contains("405"),
                               model.all.contains(where:{ $0.id == "405" }) else { throw CatalogError("手动重新导入失败") }
                         print("PASS · pending copies, safe select-all and explicit reimport")
+                        window.contentView = host
+                        window.setContentSize(NSSize(width:1050,height:660))
+                        window.appearance = NSAppearance(named:.darkAqua)
+                        model.go(.all)
+                        guard let live = model.all.first(where:{ $0.stem == "IMG_8464" }) else {
+                            throw CatalogError("未能打开缺件样例")
+                        }
+                        model.selected = live.id
+                        model.panel = .preview([live.id])
+                        try await captureGroup("details-live")
+                        guard let photo = canvases(host).first else { throw CatalogError("缺少大图预览") }
+                        photo.control.set(2)
+                        let width = photo.bounds.width
+                        @MainActor func toggleDetails() async throws {
+                            guard let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],
+                                timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                                context:nil,characters:"i",charactersIgnoringModifiers:"i",isARepeat:false,keyCode:34)
+                            else { throw CatalogError("未能构造详情快捷键") }
+                            if !window.performKeyEquivalent(with:event) { window.sendEvent(event) }
+                            try await Task.sleep(for:.milliseconds(300))
+                            host.layoutSubtreeIfNeeded()
+                        }
+                        try await toggleDetails()
+                        guard photo.bounds.width > width, photo.control.scale == 2,
+                              canvases(host).first === photo, model.selected == live.id else {
+                            throw CatalogError("收起详情未保留大图缩放或选择")
+                        }
+                        try await toggleDetails()
+                        guard photo.bounds.width == width, photo.control.scale == 2 else {
+                            throw CatalogError("展开详情未恢复大图布局")
+                        }
+                        print("PASS · live file detail and preview inspector shortcut preserve the zoom and selection")
                         try fm.removeItem(at:root)
                         exit(0)
                     } catch { print(error); exit(1) }

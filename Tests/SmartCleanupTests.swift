@@ -6,7 +6,9 @@ func exerciseSmartCleanup(_ temp:URL) throws {
     let suite = "KeptCleanup-"+UUID().uuidString
     let defaults = UserDefaults(suiteName:suite)!
     defer { defaults.removePersistentDomain(forName:suite) }
-    let model = try Model(store,sample:true,defaults:defaults)
+    defaults.set(true,forKey:"personal")
+    let model = try Model(store,sample:true,defaults:defaults,rememberSelection:false)
+    precondition(model.demo && defaults.bool(forKey:"personal"))
     model.go(.smart)
     precondition(!model.visible.contains { $0.kind == .video })
     model.smartPage = .cleanup
@@ -31,23 +33,63 @@ func exerciseSmartCleanup(_ temp:URL) throws {
     precondition(all.count == 2 && bursts.count == 1)
     let burst = bursts[0]
     precondition(burst.keeper == "32" && burst.candidates == ["300"])
-    precondition(plan.protection["301"] == "已收藏" && plan.protection["4"] == "项目素材")
-    precondition(plan.protection["311"] == "仅一份已核实" && plan.protection["33"] == "疑似重要文档")
+    precondition(plan.protection["301"] == "已收藏" && plan.protection["4"] == "相册中的素材")
+    precondition(plan.protection["311"] == CopyProtection.single.rawValue && plan.protection["33"] == "疑似重要文档")
+
+    var examples = model.all.filter { ["300","308","311","33"].contains($0.id) }
+    for n in examples.indices { examples[n].day = "2020-01-01" }
+    var index = InsightIndex()
+    index.entries["300"] = MediaInsight(flags:["验证码"])
+    index.entries["308"] = MediaInsight(flags:["验证码","支付记录"])
+    index.entries["311"] = MediaInsight(flags:["验证码"])
+    var quality = PhotoIndex()
+    quality.photos["33"] = PhotoAnalysis(tags:[],fingerprint:1,tones:Array(repeating:2,count:81),
+                                         sharpness:0,clipping:100,classified:true)
+    let mixed = CleanupPlan(items:examples,photos:quality,index:index,hidden:[:],demo:true) {
+        $0.id == "33" ? .ordinary : .screenshot
+    }
+    let tempRows = mixed.rows(.temporary,filter:nil)
+    precondition(tempRows.count == 3 && tempRows.flatMap(\.candidates) == ["300"])
+    precondition(mixed.rows(.temporary,filter:"支付记录").first?.ids == ["308"])
+    precondition(mixed.rows(.quality,filter:nil).flatMap(\.candidates) == ["33"])
 
     var selection = CleanupSelection()
     selection.recommend(all)
     precondition(selection.ids == ["300","308"] && selection.selected(bursts) == ["300"])
+    let one = selection.keepingOne(in:burst)!
+    precondition(one.selected(all) == ["300","301"] && one.keeper(burst) == "32")
+    precondition(selection.ids == ["300","308"],"one-group review must be isolated from the batch")
+    var round = CleanupRound()
+    let initial = round.pending(all)
+    round.move(1,in:initial)
+    precondition(round.position(in:initial) == 1)
+    round.advance(in:initial,later:true)
+    precondition(round.finished.isEmpty && round.pending(all).map(\.id) == [initial[0].id])
+    round.advance(in:round.pending(all),later:false)
+    round.refresh([initial[1]])
+    precondition(round.finished == [initial[0].id] && round.pending([initial[1]]).isEmpty)
+    round.resume()
+    precondition(round.pending([initial[1]]).count == 1)
+    round.refresh(all)
+    precondition(round.finished.isEmpty,"restoring an ignored group updates progress")
     model.trashCleanup(selection,topic:.similar,filter:"连拍")
     precondition(model.cat.deleted.isEmpty)
     selection.restrict(bursts)
     precondition(selection.ids == ["300"])
     selection.keep("300",in:burst)
     precondition(selection.keeper(burst) == "300" && selection.ids.isEmpty)
+    let changed = selection.keepingOne(in:burst)!
+    precondition(changed.selected(bursts) == ["32","301"] && changed.keeper(burst) == "300")
+    model.trashCleanup(changed,topic:.similar,filter:nil,comparison:all.first { $0.id != burst.id }!)
+    precondition(model.cat.deleted.isEmpty,"a decision cannot be applied to a different group")
+    selection.recommend(bursts)
+    precondition(selection.ids.isEmpty && selection.keeper(burst) == "300")
     selection.toggle(burst.items[0])
     precondition(selection.selected(bursts) == ["32"])
     selection.restrict(all)
     precondition(selection.ids == ["32"],"widening a filter must not expand a deletion")
 
+    selection = CleanupSelection()
     selection.recommend(all)
     model.setFavorite(true,for:["300"])
     selection.restrict(model.cleanupPlan.rows(.similar,filter:nil))

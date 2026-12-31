@@ -42,6 +42,8 @@ enum Scope: String, Codable, CaseIterable {
 struct StorageGroup: Codable, Identifiable, Equatable {
     var id = GroupID.fresh()
     var name = ""
+    // An absent override keeps the existing title, including automatic location names.
+    var customBackupName:String?
     var tier = Tier.hot
     var scope = Scope.all
     var years = 3
@@ -74,8 +76,9 @@ struct StorageGroup: Codable, Identifiable, Equatable {
         case .optional: return false
         }
     }
+    static let dailyTitle = "日常存储"
     static var defaults: [Self] {
-        [Self(id:.local,name:"原件",tier:.hot,scope:.recent,medium:.mac)]
+        [Self(id:.local,name:dailyTitle,tier:.hot,scope:.recent,medium:.mac)]
     }
     // Only old snapshots and the example catalog use fixed backup IDs.
     static func legacyBackups(for kind:LibraryKind) -> [Self] {
@@ -180,6 +183,55 @@ extension Asset {
 }
 
 extension Catalog {
+    // One row represents one independently checked copy. Its locations share a
+    // scope, irrespective of which service was connected first.
+    var visibleBackups:[StorageGroup] {
+        let indexed = Dictionary(grouping:sources,by:\.groupID)
+        return groups.filter { group in
+            guard let locations = indexed[group.id] else { return false }
+            return locations.allSatisfy { ($0.remote || $0.backupFolder == true) && !$0.isManagedOriginals && !$0.isApplePhotos }
+        }
+    }
+    var shareableBackups:[StorageGroup] {
+        visibleBackups.filter { backupLayer($0) != nil && $0.scope != .optional && $0.scope != .phone && $0.medium != .phone }
+    }
+    func storageTitle(_ group:StorageGroup) -> String {
+        guard photoLibrary else { return group.name }
+        if group.id == hotGroup?.id && (current.hotStorage != nil || ["原件","原件存储","本地热库"].contains(group.name)) {
+            return StorageGroup.dailyTitle
+        }
+        if visibleBackups.contains(where:{ $0.id == group.id }) { return backupTitle(group.id) }
+        return group.name
+    }
+    func backupTitle(_ id:GroupID) -> String {
+        group(id)?.customBackupName ?? defaultBackupTitle(id)
+    }
+    func defaultBackupTitle(_ id:GroupID) -> String {
+        if demo, let group = group(id) { return group.name }
+        let members = sources.filter { $0.groupID == id }
+        if let first = members.first, members.count > 1, members.allSatisfy({ $0.name == first.name }) {
+            return first.name+"（\(members.count) 个位置）"
+        }
+        return members.map(backupLocationName).joined(separator:" + ")
+    }
+    func backupLocationName(_ source:Source) -> String {
+        let matches = sources.filter { $0.remote && $0.name.localizedCaseInsensitiveCompare(source.name) == .orderedSame }
+        guard matches.count > 1, let index = matches.firstIndex(where:{ $0.id == source.id }) else { return source.name }
+        return source.name+"（\(index+1)）"
+    }
+    func suggestedBackupName(_ title:String) -> String {
+        let base = String(title.prefix(72))
+        var label = base
+        var n = 2
+        while sources.contains(where:{ $0.remote && $0.name.localizedCaseInsensitiveCompare(label) == .orderedSame }) {
+            label = base+" \(n)"
+            n += 1
+        }
+        return label
+    }
+}
+
+extension Catalog {
     func backupLayer(_ group:StorageGroup) -> BackupLayer? {
         if let mac = current.hotStorage?.macID, sources.contains(where:{ $0.id == mac && $0.groupID == group.id }) { return nil }
         return BackupLayer.allCases.first { $0.tier == group.tier }
@@ -191,9 +243,15 @@ extension Catalog {
     }
     // Unbound rules stay available for reconnecting and undo, but have no coverage target.
     var activeStorageGroups:[StorageGroup] {
-        guard !demo, isMainLibrary, photoLibrary else { return groups }
+        guard isMainLibrary, photoLibrary else { return groups }
         let used = Set(sources.map(\.groupID))
-        return groups.filter { used.contains($0.id) || backupLayer($0) == nil }
+        return groups.filter { group in
+            if used.contains(group.id) { return true }
+            // Removed example backups retain their rule for undo. A custom local
+            // rule can still express an unmet requirement before a disk is added.
+            if demo { return ![.phone,.network,.cloud].contains(group.medium) }
+            return backupLayer(group) == nil
+        }
     }
     var backupGroups:[StorageGroup] {
         let used = Set(sources.map(\.groupID))
@@ -226,7 +284,6 @@ extension Catalog {
         let members = Dictionary(grouping:backupBindings,by:\.groupID)
         func independent(_ a:Source,_ b:Source) -> Bool {
             guard !a.sharesBackupStorage(with:b) else { return false }
-            if demo { return true }
             if let first = a.deviceID, let second = b.deviceID { return first != second }
             if let first = a.diskUUID, let second = b.diskUUID, !first.isEmpty, !second.isEmpty {
                 return first.lowercased() != second.lowercased()
@@ -247,7 +304,7 @@ extension Catalog {
     }
 
     func validateBackupChanges(from previous:Catalog) throws {
-        guard !demo, workspaceID == previous.workspaceID, mainLibrary.id == previous.mainLibrary.id else { return }
+        guard demo == previous.demo, workspaceID == previous.workspaceID, mainLibrary.id == previous.mainLibrary.id else { return }
         let bindings = backupBindings
         guard bindings.count > 1 else { return }
         let old = Dictionary(uniqueKeysWithValues:previous.backupBindings.map { ($0.id,$0) })
@@ -276,8 +333,8 @@ extension Catalog {
     var windowSummary:String {
         let groups = activeStorageGroups
         let windows = groups.filter(\.isHotWindow)
-        if windows.isEmpty { return "原件不按年份移除。" }
-        let limits = windows.map { "原件保留近 \($0.years) 个自然年" }.joined(separator:"，")
+        if windows.isEmpty { return "日常存储保留全部年份。" }
+        let limits = windows.map { "日常存储保留近 \($0.years) 个自然年" }.joined(separator:"，")
         if independentArchives.isEmpty {
             return limits+"。需要两份互相独立的完整备份，才能估算可释放空间。"
         }

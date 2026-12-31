@@ -57,6 +57,7 @@ struct DeviceDocument:Codable {
         let kind:LibraryKind
         let catalogRevision:Int
         let locations:[Directory]
+        let projectBackup:ProjectBackup?
     }
     private static let currentFormat = "kept-storage-1"
     let format:String
@@ -71,8 +72,8 @@ struct DeviceDocument:Codable {
     let libraries:[Library]
 
     init(catalog:Catalog,device:StorageDevice) throws {
-        guard !catalog.demo, device.medium != .phone, catalog.device(device.id) != nil else {
-            throw CatalogError("请先在个人库登记可管理的介质。")
+        guard device.medium != .phone, catalog.device(device.id) != nil else {
+            throw CatalogError("请先登记可管理的介质。")
         }
         try catalog.validate()
         format = Self.currentFormat
@@ -91,7 +92,7 @@ struct DeviceDocument:Codable {
             var entries = [Directory]()
             var view = catalog
             try view.selectLibrary(lib.id)
-            let assets = linked.contains(where:{ $0.annualChecks != nil }) ? view.assets() : []
+            let assets = view.photoLibrary && (!view.projects.isEmpty || linked.contains(where:{ $0.annualChecks != nil })) ? view.assets() : []
             for raw in linked {
                 let s = raw.catalogView
                 guard s.medium != .phone, let policy = view.group(s.groupID) else { throw CatalogError("无效的介质位置。") }
@@ -108,7 +109,7 @@ struct DeviceDocument:Codable {
                     files = list.files.map { .init(path:$0.path,bytes:$0.size,sha256:$0.sha256,primary:nil,markedDeleted:nil) }
                 } else {
                     files = s.copies.flatMap { copy in
-                        copy.files.map { .init(path:$0.file,bytes:$0.size,sha256:$0.hash,primary:copy.primary,markedDeleted:lib.deleted[copy.id] != nil) }
+                        copy.files.map { .init(path:$0.file,bytes:$0.size,sha256:catalog.demo ? nil : $0.hash,primary:copy.primary,markedDeleted:lib.deleted[copy.id] != nil) }
                     }
                 }
                 let annual:[Annual] = (s.annualChecks ?? [:]).sorted { $0.key < $1.key }.map { year,run in
@@ -121,7 +122,9 @@ struct DeviceDocument:Codable {
                                      lastInventory:s.inventory?.date,lastFullScan:s.copies.isEmpty ? nil : s.scanned,
                                      files:files,annualSync:annual))
             }
-            results.append(.init(libraryId:lib.id,name:lib.name,kind:lib.kind,catalogRevision:lib.revision,locations:entries))
+            let links = view.photoLibrary ? try ProjectBackup(catalog:view,device:device.id,assets:assets) : nil
+            results.append(.init(libraryId:lib.id,name:lib.name,kind:lib.kind,catalogRevision:lib.revision,
+                                 locations:entries,projectBackup:links))
         }
         libraries = results
     }
@@ -137,6 +140,14 @@ struct DeviceDocument:Codable {
         guard let doc = try? decoder.decode(Self.self,from:data), doc.format == currentFormat,
               doc.revision > 0, doc.revision < Int.max, doc.medium != .phone else {
             throw CatalogError("无法识别 Kept 介质文件，请检查文件格式和内容。")
+        }
+        var seen = Set<UUID>()
+        for library in doc.libraries {
+            guard seen.insert(library.libraryId).inserted, library.projectBackup == nil || library.kind == .photos else {
+                throw CatalogError("介质中的资产库记录不匹配。")
+            }
+            try library.projectBackup?.validate(workspace:doc.workspaceId,library:library.libraryId,
+                                                storage:doc.storageId,revision:library.catalogRevision)
         }
         return doc
     }
@@ -205,6 +216,18 @@ extension DeviceMetadata {
         guard digest(data) == expected else { throw CatalogError("介质身份或版本有变化，请到「资产库与介质」读取身份后核对。") }
         _ = try verify(data,device:device,workspace:catalog.workspaceID)
     }
+    static func simulateWrite(_ id:UUID,catalog:Catalog) throws -> StorageDevice {
+        guard catalog.demo, var device = catalog.device(id) else { throw CatalogError("未找到模拟介质。") }
+        let data = try DeviceDocument(catalog:catalog,device:device).encoded()
+        let readback = try verify(data,device:device,workspace:catalog.workspaceID)
+        device.simulatedMetadata = data
+        device.lastWrite = readback.writtenAt
+        device.lastRevision = readback.revision
+        device.syncProjects = true
+        device.savedDigest = digest(data)
+        return device
+    }
+
     static func write(_ id:UUID,catalog:Catalog) throws -> StorageDevice {
         guard var device = catalog.device(id), !catalog.demo, !device.root.isEmpty else { throw CatalogError("请先登记根目录。") }
         let document = try DeviceDocument(catalog:catalog,device:device)
@@ -249,6 +272,7 @@ extension DeviceMetadata {
         guard try read(root:device.root) == data else { throw CatalogError("写入后回读不符，请核对介质。") }
         device.lastWrite = document.writtenAt
         device.lastRevision = document.revision
+        device.syncProjects = true
         device.savedDigest = digest(data)
         return device
     }

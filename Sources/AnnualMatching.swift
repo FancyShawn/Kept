@@ -1,12 +1,7 @@
 import Foundation
 
 struct UploadLayout:Codable,Equatable {
-    enum Kind:String,Codable,CaseIterable {
-        case folders = "保留来源子目录", flat = "直接放入目标目录", month = "按拍摄月份"
-    }
-    var folder = "{年份}"
-    var kind = Kind.folders
-    var projectFolder:String?
+    var folder:String
 
     func validate() throws {
         guard folder.isEmpty || (folder.rangeOfCharacter(from:.controlCharacters) == nil &&
@@ -18,16 +13,6 @@ struct UploadLayout:Codable,Equatable {
         if path.isEmpty { return base }
         if base.isEmpty || base.hasSuffix("/") { return base+path }
         return base+"/"+path
-    }
-    func proposal(_ part:Component,asset:Asset) -> String {
-        switch kind {
-        case .folders: return ManualPlan.relative(part.file,year:asset.year)
-        case .flat: return part.name
-        case .month:
-            let month = asset.day.split(separator:"-").dropFirst().first.flatMap { Int($0) }
-            guard let month, (1...12).contains(month) else { return "月份待确认/"+part.name }
-            return String(format:"%02d/",month)+part.name
-        }
     }
 }
 
@@ -72,7 +57,7 @@ extension ManualPlan {
         // Resolve the misplaced components first, then re-inventory.
         var misplacedAssets = Set<String>()
         for (part,match) in zip(expected,matches) {
-            if case .found(let entry) = match, rule.issue(at:UploadLayout.join(root,entry.path),year:year,project:part.project) != nil {
+            if case .found(let entry) = match, rule.issue(at:UploadLayout.join(root,entry.path),year:year,month:part.month,project:part.project) != nil {
                 misplacedAssets.insert(part.asset)
             }
         }
@@ -87,19 +72,6 @@ extension ManualPlan {
         var unsafeMatches = Set<Int>()
         for i in paths.indices {
             if case .absent = matches[i] { counts[paths[i].lowercased(),default:0] += 1 }
-        }
-        // Project folders span years. Two independently exported annual plans
-        // must not direct different originals to the same path.
-        let plannedProjects = Set(expected.compactMap { $0.project })
-        if !plannedProjects.isEmpty && !counts.isEmpty {
-            for other in all where other.year != year && other.deleted == nil {
-                guard let project = other.project?.name, plannedProjects.contains(project),
-                      let folder = rule.relativeDirectory(other.year,project:project) else { continue }
-                for file in other.files {
-                    let path = UploadLayout.join(folder,rule.proposal(file,asset:other)).lowercased()
-                    if counts[path] != nil { counts[path] = 2 }
-                }
-            }
         }
         for i in paths.indices {
             let part = expected[i]
@@ -129,8 +101,8 @@ extension ManualPlan {
                     add(actual,"组件分散、重复占用或涉及删除标记",.conflict,part)
                 } else {
                     add(actual,entry.sha256 == nil ? "文件名和大小匹配" : "SHA-256 相符",entry.sha256 == nil ? .match : .digest,part)
-                    results[results.count-1].placement = rule.issue(at:actual,year:year,project:part.project)
-                    results[results.count-1].suggestedDirectory = standard
+                    results[results.count-1].placement = rule.issue(at:actual,year:year,month:part.month,project:part.project)
+                    results[results.count-1].suggestedDirectory = UploadLayout.join(standard,part.month)
                     if part.hash == part.asset || hits[part.asset] == nil { hits[part.asset] = entry.path }
                 }
             case .uncertain(let reason,let candidates):
