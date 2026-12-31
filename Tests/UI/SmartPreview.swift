@@ -230,7 +230,11 @@ import AppKit
                         try await Task.sleep(for:.milliseconds(400))
                         try await click(size.width-68,154)
                         try await captureGroup("cleanup-changed")
-                        let removed = first.ids.subtracting([first.items[1].id])
+                        // The click above selects the rightmost card, including in a three-shot burst.
+                        guard first.items.count >= 2, let keeper = first.items.last else {
+                            throw CatalogError("缺少可切换的保留项")
+                        }
+                        let removed = first.ids.subtracting([keeper.id])
                         print("PASS · defer without writes, keep all, restore and change keeper")
                         let beforeGroup = model.cat.current.revision
                         try await confirmCleanup(.alertSecondButtonReturn)
