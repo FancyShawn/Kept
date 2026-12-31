@@ -12,6 +12,7 @@ struct ImportResume:Codable,Identifiable {
         let medium:Medium?
         let deviceID:UUID?
         let diskUUID:String?
+        let appleLibraryID:String?
     }
     private struct Part:Hashable,Codable {
         let path:String
@@ -23,7 +24,7 @@ struct ImportResume:Codable,Identifiable {
         let parts:[Part]
         let intent:Intent
         let anchor:String?
-        let previousDeletion:Date?
+        let previouslyDeleted:Bool?
 
         static func parts(_ row:ImportRow) -> [Part] {
             row.incoming.files.map(Part.init).sorted { $0.path < $1.path }
@@ -40,14 +41,14 @@ struct ImportResume:Codable,Identifiable {
             }
             parts = Self.parts(row)
             anchor = row.anchor?.files.first?.hash
-            previousDeletion = row.previousDeletion
+            previouslyDeleted = row.previouslyDeleted ? true : nil
         }
 
         // A crash can leave just the still of a Live Photo published.
         // Complete it only if the planner found the same primary and every
         // component already there belongs to the original selected group.
         func accepts(_ row:ImportRow) -> Bool {
-            guard let next = Item(row), previousDeletion == next.previousDeletion else { return false }
+            guard let next = Item(row), previouslyDeleted == next.previouslyDeleted else { return false }
             if self == next { return true }
             guard intent == .fresh, next.intent == .fill, parts == next.parts,
                   let existing = row.anchor, let first = existing.files.first,
@@ -70,7 +71,7 @@ struct ImportResume:Codable,Identifiable {
     var count:Int { items.count }
     var source:Source {
         Source(id:origin.id,name:origin.name,groupID:origin.groupID,path:origin.path,connected:false,
-               medium:origin.medium,deviceID:origin.deviceID,diskUUID:origin.diskUUID)
+               medium:origin.medium,deviceID:origin.deviceID,diskUUID:origin.diskUUID,appleLibraryID:origin.appleLibraryID)
     }
 
     init(plan:ImportPlan,selected:Set<UUID>,catalog:Catalog,targetID:String? = nil,
@@ -81,7 +82,7 @@ struct ImportResume:Codable,Identifiable {
         library = catalog.current.id
         let input = plan.input
         origin = Origin(id:input.id,name:input.name,path:input.path,groupID:input.groupID,
-                        medium:input.medium,deviceID:input.deviceID,diskUUID:input.diskUUID)
+                        medium:input.medium,deviceID:input.deviceID,diskUUID:input.diskUUID,appleLibraryID:input.appleLibraryID)
         projectID = plan.selectedProject?.id
         if let draftProject, draftProject.id == plan.selectedProject?.id {
             self.draftProject = MediaProject(id:draftProject.id,name:draftProject.name,keepLocal:draftProject.keepLocal)
@@ -93,7 +94,10 @@ struct ImportResume:Codable,Identifiable {
     }
 
     private func matches(_ plan:ImportPlan) -> Bool {
-        plan.input.path == origin.path && (origin.diskUUID == nil || plan.input.diskUUID == origin.diskUUID) &&
+        let sameSource = origin.appleLibraryID == nil ? plan.input.path == origin.path :
+            (plan.input.id == origin.id && plan.input.diskUUID == origin.diskUUID)
+        return sameSource && plan.input.appleLibraryID == origin.appleLibraryID &&
+        (origin.diskUUID == nil || plan.input.diskUUID == origin.diskUUID) &&
         (targetID == nil || plan.destination.id == targetID) && plan.selectedProject?.id == projectID
     }
 

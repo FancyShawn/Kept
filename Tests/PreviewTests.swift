@@ -43,6 +43,8 @@ func exercisePreview(_ root:URL) async throws {
     let cat = Catalog(demo:false,sources:[result])
     let assets = cat.assets()
     precondition(assets.count == 2 && assets.allSatisfy { $0.motionHash == hash })
+    let insights = try await MediaReader.read(assets.filter { $0.kind == .video },catalog:cat,previews:cache) { _ in }
+    precondition(insights.entries[hash]?.frames.count == 5 && insights.entries[hash]?.duration == 8)
     let summary = try PreviewSummary.read(assets:assets,cache:cache)
     precondition(summary.total == 2 && summary.posters == 2 && summary.videos == 1 && summary.clips == 1 && summary.missing.isEmpty)
     try await exerciseOriginal(cat,base:base)

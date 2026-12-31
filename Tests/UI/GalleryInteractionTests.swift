@@ -62,7 +62,7 @@ import UniformTypeIdentifiers
         }
         try await Task.sleep(for:.milliseconds(250))
         try await click(size.width-15)
-        try check(!model.importing && titles == ["从文件夹导入…","接入 Apple 照片…","同步 Apple 照片…"],"import menu did not open")
+        try check(!model.importing && titles == ["从文件夹导入","接入 Apple 照片","同步 Apple 照片"],"import menu did not open")
         titles = []
         try await click(25)
         try check(model.importing && titles.isEmpty,"primary import action was intercepted")
@@ -109,6 +109,227 @@ import UniformTypeIdentifiers
             window.sendEvent(event)
         }
         try await settle()
+        if CommandLine.arguments.contains("--photo-storage") {
+            var mac = Source(name:"Mac 本机",groupID:.local,path:m.store.originals.path,medium:.mac,managedLocation:.app)
+            mac.copies = (1...5).map { index in
+                CopyInfo(day:"2025-04-06",files:[Component(ext:"JPG",size:3_435_563,hash:String(repeating:String(index),count:64),file:"IMG_\(index).JPG")])
+            }
+            var photos = Source(name:"Photos Library",groupID:.local,path:root.appendingPathComponent("Photos.photoslibrary").path,
+                                medium:.mac,appleLibraryID:UUID().uuidString)
+            var item = CopyInfo(day:"2025-05-01",files:[Component(ext:"JPG",size:3_435_122,hash:String(repeating:"a",count:64),file:"IMG.JPG")])
+            item.applePhoto = ApplePhoto(uuid:UUID().uuidString,favorite:true,albums:[],local:true,originalExtension:"jpg")
+            photos.copies = (10...15).map { index in
+                var copy = item
+                copy.files[0].hash = String(repeating:String(index,radix:16),count:64)
+                copy.files[0].file = "IMG_\(index).JPG"
+                return copy
+            }
+            photos.scanned = Date().addingTimeInterval(-7200)
+            var disk = photos
+            disk.id = UUID().uuidString
+            disk.appleLibraryID = UUID().uuidString
+            disk.diskUUID = "other-disk"
+            disk.name = "旅行图库"
+            disk.path = "/Volumes/旅行归档盘/旅行.photoslibrary"
+            disk.medium = .disk
+            var external = Catalog(demo:false,sources:[mac,photos,disk])
+            external.libraries[0].hotStorage = HotSettings(macID:mac.id)
+            try m.commit(external)
+            m.go(.all)
+            m.managing = true
+            m.expandedGroups = [.local]
+            try await settle()
+            let devices = StorageDeviceSection.sections(in:m.cat,disks:m.disks,group:.local)
+            try check(devices.first?.name == MacModel.current.rawValue && devices.last?.name == "旅行归档盘")
+            for family in MacModel.allCases {
+                try check(NSImage(systemSymbolName:family.symbol,accessibilityDescription:nil) != nil)
+            }
+            print("PASS · local hardware label, system device icons and separate external volume")
+            try capture("storage")
+            window.setContentSize(NSSize(width:1050,height:660))
+            try await settle()
+            try capture("storage-small")
+            try check(m.cat.visibleBackups.isEmpty)
+            for step in 0...2 {
+                let cloudID = step == 2 ? m.cat.visibleBackups.last?.id : nil
+                let setup = NSHostingView(rootView:BackupSetup(m:m,joining:cloudID))
+                let sheet = NSWindow(contentRect:NSRect(origin:CGPoint(x:-5000,y:-5000),size:setup.fittingSize),
+                                     styleMask:[.borderless],backing:.buffered,defer:false)
+                sheet.contentView = setup
+                sheet.orderBack(nil)
+                try await settle()
+                func snapshot(_ stage:String) throws {
+                    guard CommandLine.arguments.contains("--snapshots") else { return }
+                    setup.layoutSubtreeIfNeeded()
+                    let rep = try require(setup.bitmapImageRepForCachingDisplay(in:setup.bounds))
+                    setup.cacheDisplay(in:setup.bounds,to:rep)
+                    try require(rep.representation(using:.png,properties:[:])).write(to:URL(fileURLWithPath:"build/qa-backup-\(step)-"+stage+".png"))
+                }
+                func clickSetup(_ x:CGFloat,_ y:CGFloat) async throws {
+                    for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                        sheet.sendEvent(try require(NSEvent.mouseEvent(with:type,location:CGPoint(x:x,y:setup.bounds.height-y),modifierFlags:[],
+                            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:sheet.windowNumber,
+                            context:nil,eventNumber:1,clickCount:1,pressure:1)))
+                    }
+                    try await settle()
+                    sheet.setContentSize(setup.fittingSize)
+                    try await settle()
+                }
+                try snapshot("initial")
+                if step == 0 {
+                    try await clickSetup(60,setup.bounds.height-41)
+                    try snapshot("advanced")
+                    try await clickSetup(60,setup.bounds.height-41)
+                    sheet.appearance = NSAppearance(named:.aqua)
+                    try await settle()
+                    try snapshot("light")
+                    sheet.appearance = NSAppearance(named:.darkAqua)
+                    try await settle()
+                }
+                let count = m.cat.groups.count
+                try await clickSetup(466,setup.bounds.height-41)
+                try check(m.cat.groups.count == count,"no empty group before a folder has been chosen")
+                try await clickSetup([462,208,336][step],108)
+                try snapshot("chosen")
+                try await clickSetup(466,setup.bounds.height-41)
+                try snapshot("saved")
+                try check(m.cat.groups.count == count+(step == 2 ? 0 : 1) && !m.busy,"save without probing network")
+                try check(m.cat.visibleBackups.count == min(step+1,2))
+                if step == 0 {
+                    var nas = m.cat
+                    let index = try require(nas.sources.indices.last)
+                    nas.sources[index].name = "绿联 NAS"
+                    nas.sources[index].path = root.appendingPathComponent("TestArchive").path
+                    nas.sources[index].copies = mac.copies + [CopyInfo(day:"2025-04-06",files:[
+                        Component(ext:"JPG",size:321_678,hash:String(repeating:"7",count:64),file:"仅 NAS_街景.jpg")])]
+                    try m.commit(nas)
+                    try await settle()
+                    try check(m.cat.visibleBackups.first?.scope == .all)
+                    try capture("one-backup")
+                }
+                sheet.orderOut(nil)
+            }
+            let shared = try require(m.cat.visibleBackups.last)
+            try check(m.cat.backupTitle(shared.id) == "阿里云盘 + 百度网盘")
+            try check(m.cat.sources.last?.listingOnly == true)
+            try check(m.cat.sources.filter { $0.groupID == shared.id }.count == 2)
+            print("PASS · one independent NAS, two cloud locations sharing another backup, no automatic network use")
+            window.setContentSize(NSSize(width:1150,height:865))
+            try await settle()
+            try capture("storage-verified")
+            func clickHeader() async throws {
+                let point = CGPoint(x:window.frame.width-93,y:window.frame.height-98)
+                try send(.leftMouseDown,point)
+                try send(.leftMouseUp,point)
+                try await settle()
+            }
+            try await clickHeader()
+            try check(m.managing && m.groupFilter == nil && !m.importing)
+            try capture("original-details")
+            try await clickHeader()
+            try check(m.managing && m.groupFilter == nil && !m.importing)
+            print("PASS · local file details stay in storage management")
+            prefs.set(KeptAppearance.light.rawValue,forKey:KeptAppearance.key)
+            try await settle()
+            try capture("storage-light")
+            prefs.set(KeptAppearance.dark.rawValue,forKey:KeptAppearance.key)
+            try await settle()
+            let row = NSHostingView(rootView:LocalLocationRow(m:m,source:photos).buttonStyle(.plain).frame(width:680,height:48))
+            let rowWindow = NSWindow(contentRect:NSRect(x:-5000,y:-5000,width:680,height:48),styleMask:[.borderless],backing:.buffered,defer:false)
+            rowWindow.contentView = row
+            rowWindow.makeKeyAndOrderFront(nil)
+            try await settle()
+            var titles = [String]()
+            let token = NotificationCenter.default.addObserver(forName:NSMenu.didBeginTrackingNotification,object:nil,queue:.main) { note in
+                MainActor.assumeIsolated {
+                    guard let menu = note.object as? NSMenu else { return }
+                    titles = menu.items.filter { !$0.title.isEmpty }.map(\.title)
+                    RunLoop.main.perform(inModes:[.eventTracking,.default]) { menu.cancelTracking() }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                rowWindow.sendEvent(try require(NSEvent.mouseEvent(with:type,location:CGPoint(x:666,y:24),modifierFlags:[],
+                    timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:rowWindow.windowNumber,
+                    context:nil,eventNumber:1,clickCount:1,pressure:1)))
+            }
+            try await settle()
+            try check(titles == ["同步","迁移到在册","解除关联"],"menu did not open in order: \(titles)")
+            rowWindow.orderOut(nil)
+            m.migrateApplePhotos(disk)
+            try check(!m.importing,"offline Photos must not open the import sheet")
+            m.migrateApplePhotos(photos)
+            try check(m.importing && m.appleMigrationID == photos.id)
+            m.importing = false
+            try check(m.appleMigrationID == nil)
+            window.orderOut(nil)
+            print("PASS · Photos migration routing, offline guard and dismissal")
+            return
+        }
+        if CommandLine.arguments.contains("--trash-tabs") {
+            var sample = m.cat
+            sample.deleted["32"] = Date()
+            sample.deleted["405"] = Date()
+            let plan = try TrashPlan(["32"],in:sample)
+            try m.commit(plan.result())
+            m.go(.trash)
+            try await settle()
+            try check(m.trashCount == 1 && m.cat.current.pendingCleanup?.count == 1)
+            try check(find(host) != nil,"gallery missing on trash tab")
+            let revision = m.cat.current.revision
+            func press(_ x:CGFloat,_ y:CGFloat = 52) async throws {
+                let point = CGPoint(x:x,y:window.frame.height-y)
+                try send(.leftMouseDown,point)
+                try send(.leftMouseUp,point)
+                try await settle()
+            }
+            try check(m.selected == nil,"trash should open without preselecting an item")
+            try capture("recycle")
+            try await press(367)
+            try capture("pending")
+            try check(find(host) == nil,"pending tab did not replace the gallery")
+            try await press(420,134)
+            try capture("pending-open")
+            try check(m.cat.current.revision == revision && m.cat.current.pendingCleanup?.count == 1,"disclosure cannot resolve a location")
+            try await press(255)
+            try check(find(host) != nil && m.trashPlan == nil,"trash tab did not restore the gallery")
+            try check(m.cat.current.revision == revision && m.visible.map(\.id) == ["405"])
+            let surface = try require(find(host))
+            let cell = try require(surface.cells["405"])
+            let point = surface.convert(CGPoint(x:cell.midX,y:cell.midY),to:nil)
+            try await press(point.x,window.frame.height-point.y)
+            try check(m.selected == "405" && m.trashPlan == nil,"click selects without purging")
+            try capture("recycle-selected")
+            try await press(window.frame.width-115,window.frame.height-34)
+            try check(m.cat.deleted.isEmpty && m.cat.current.pendingCleanup?.count == 1,"restore only selected local item")
+            m.status = ""
+            try await settle()
+            try capture("recycle-empty")
+            var many = m.cat
+            for id in ["33","34","35","36","37","38","39","40","41","42"] {
+                many.deleted[id] = Date()
+            }
+            try m.commit(many)
+            try await settle()
+            try capture("recycle-many")
+            window.setContentSize(NSSize(width:1050,height:660))
+            try await settle()
+            try capture("recycle-small")
+            let mac = Source(name:"Mac",groupID:.local,path:m.store.originals.path,medium:.mac,managedLocation:.app)
+            let entry = AppleTrashItem(uuid:UUID().uuidString,hash:String(repeating:"a",count:64),name:"IMG_7284.HEIC")
+            let photos = Source(name:"旅行图库",groupID:.local,path:root.appendingPathComponent("旅行.photoslibrary").path,
+                                medium:.mac,appleLibraryID:UUID().uuidString,appleTrash:[entry])
+            var external = Catalog(demo:false,sources:[mac,photos])
+            external.libraries[0].hotStorage = HotSettings(macID:mac.id)
+            try m.commit(external)
+            m.go(.trash)
+            try await settle()
+            try check(!m.hotSetupRequired && m.trashCount == 1 && m.visible.isEmpty,"external items must stay read-only")
+            try capture("recycle-apple")
+            window.orderOut(nil)
+            print("PASS · trash and cleanup tabs, safe disclosure, explicit selection, restore and read-only Photos")
+            return
+        }
         if CommandLine.arguments.contains("--appearance") {
             try check(KeptAppearance.saved(in:prefs) == .system)
             let selected = try require(m.visible.last).id
@@ -172,10 +393,10 @@ import UniformTypeIdentifiers
                 try send(.leftMouseUp,point)
                 try await settle()
             }
-            try await clickNAS(483)
+            try await clickNAS(471)
             try check(m.managing && !m.previewing && m.groupFilter == nil)
             try capture("nas")
-            try await clickNAS(506)
+            try await clickNAS(495)
             try check(m.status.contains("NAS") && m.job == nil && m.demo,"only recheck the demo catalog")
             try capture("rechecked")
             window.orderOut(nil)
@@ -334,7 +555,7 @@ import UniformTypeIdentifiers
         let returned = try require(find(host))
         try check(m.panel == nil && returned.batch == beforeSettings.0,"Esc leaves preview without clearing the batch")
         let restoredY = returned.convert(try require(returned.cells[visibleItem.key]),to:nil).midY
-        try check(abs(restoredY-y) < 1,"restore scroll after selection preview")
+        try check(abs(restoredY-y) < 1,"restore scroll after selection preview at \(y), got \(restoredY)")
         print("PASS · back from inline preview preserves scroll and selected items")
         m.search = "nothing matches this"
         try await settle()
@@ -419,8 +640,12 @@ import UniformTypeIdentifiers
             RunLoop.main.add(timer,forMode:.modalPanel)
             defer { timer.invalidate() }
             try check(shortcut("\u{7f}",51),"move selection to trash shortcut")
-            try await settle()
+            // Keyboard shortcuts may be dispatched on a subsequent AppKit turn.
+            // Keep the modal observer alive until the alert actually appears.
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !presented && ContinuousClock.now < deadline { try await Task.sleep(for:.milliseconds(25)) }
             try check(presented,"deletion requires confirmation")
+            try await settle()
         }
         try await deleteSelection(.alertSecondButtonReturn)
         try check(filtered.batch == group && m.cat.deleted.isEmpty,"cancel preserves selection")

@@ -63,7 +63,7 @@ struct LibrarySettings:View {
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(Color.plane)
-        .alert("放弃对热存储的更改？",isPresented:$confirmDiscard) {
+        .alert("放弃对原件存储设置的更改？",isPresented:$confirmDiscard) {
             Button("继续编辑",role:.cancel) {}
             Button("放弃更改",role:.destructive) {
                 edited = false

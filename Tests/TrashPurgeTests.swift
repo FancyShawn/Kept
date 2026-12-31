@@ -45,7 +45,7 @@ func exerciseTrashPurge(_ base:URL) async throws {
     let mixed = try TrashPlan([id],in:otherCatalog)
     let updated = try mixed.result()
     precondition(mixed.retained == [id] && updated.deleted[id] == nil && updated.sources[0].copies.count == 1)
-    precondition(updated.assets().map(\.id) == [other.hash] && updated.current.purgeHistory?[id]?.pending == true)
+    precondition(updated.assets().map(\.id) == [other.hash] && updated.current.pendingCleanup?[id] != nil)
     var cloud = Source(name:"云盘",groupID:.cloud,connected:false,medium:.cloud)
     cloud.inventory = Inventory(date:Date(),origin:"导入清单",files:[.init(path:"云相册/test.jpg",size:photo.size)])
     var nas = Source(name:"NAS",groupID:.nas,path:base.path+"/nas",connected:false,copies:[copy],medium:.network)
@@ -54,17 +54,66 @@ func exerciseTrashPurge(_ base:URL) async throws {
     let localOnly = try TrashPlan([id],in:network)
     precondition(localOnly.targets.map(\.id) == [mac.id])
     var after = try localOnly.result()
-    let history = after.current.purgeHistory![id]!
+    let history = after.current.pendingCleanup![id]!
     precondition(history.locations[cloud.id]?.paths == ["云相册/test.jpg"] && history.locations[nas.id]?.paths.count == 3)
     precondition(after.sources[1].copies.count == 1 && after.assets().map(\.id) == [other.hash])
-    after.libraries[0].purgeHistory?[id]?.locations[nas.id]?.checked = Date()
+    precondition(history.locations[cloud.id]?.uncertain == true && history.locations[nas.id]?.uncertain == false)
     nas.scanned = Date().addingTimeInterval(10)
-    after.libraries[0].refreshPurgeLocations([nas])
-    precondition(after.current.purgeHistory?[id]?.locations[nas.id]?.checked == nil)
     nas.copies = []
     after.libraries[0].refreshPurgeLocations([nas])
-    precondition(after.current.purgeHistory?[id]?.locations[nas.id]?.paths.count == 3)
-    print("PASS · remote originals retained, full and listing paths tracked, missing scans never confirm deletion")
+    precondition(after.current.pendingCleanup?[id]?.locations[nas.id]?.missing == false)
+    nas.connected = true
+    after.libraries[0].refreshPurgeLocations([nas])
+    precondition(after.current.pendingCleanup?[id]?.locations[nas.id]?.missing == true)
+    after.libraries[0].resolveCleanup(nas.id,for:id)
+    nas.copies = [copy]
+    after.libraries[0].refreshPurgeLocations([nas])
+    precondition(after.current.pendingCleanup?[id]?.locations[nas.id] == nil)
+    print("PASS · backup evidence, offline safety, missing flags and permanent dismissal")
+    var noHits = network
+    noHits.sources[1].copies = []
+    noHits.sources[2].inventory = nil
+    let minimal = try TrashPlan([id],in:noHits).result()
+    precondition(minimal.current.pendingCleanup == nil && minimal.current.suppressedIDs == [id,motion.hash])
+    let raw = try Snapshot(minimal).catalog
+    let text = String(decoding:raw,as:UTF8.self)
+    precondition(!text.contains("test.jpg") && !text.contains("purgeHistory") && !text.contains("test.mov"))
+    let packed = try JSONDecoder().decode(Data.self,from:JSONEncoder().encode(minimal.current.deletedHashes))
+    precondition(packed.count == 64)
+    let roundTrip = try JSONDecoder().decode(Catalog.self,from:raw)
+    precondition(roundTrip.current.suppressedIDs == [id,motion.hash])
+    let malformed = try JSONEncoder().encode(Data(count:33))
+    precondition((try? JSONDecoder().decode(DeletionIndex.self,from:malformed)) == nil)
+    var old = Catalog(demo:false)
+    let oldRecord = PurgeRecord(name:"old.jpg",size:1,year:2024,motion:motion.hash,date:Date(),
+        locations:[nas.id:.init(name:nas.name,paths:[]),cloud.id:.init(name:cloud.name,paths:["old.jpg"],checked:Date())])
+    old.libraries[0].purgeHistory = [id:oldRecord,other.hash:PurgeRecord(name:"again.png",size:2,year:2025,motion:nil,date:Date(),reimported:Date())]
+    try store.save(old)
+    let defaults = UserDefaults(suiteName:"test-"+UUID().uuidString)!
+    let cleanup = try Model(store,sample:false,defaults:defaults)
+    let migrated = try store.load(false)!
+    precondition(!migrated.migratedDeletions && migrated.current.purgeHistory == nil && migrated.current.pendingCleanup == nil)
+    precondition(migrated.current.suppressedIDs == [id,motion.hash])
+    precondition(cleanup.cat.current.suppressedIDs == migrated.current.suppressedIDs)
+    print("PASS · packed SHA-256 only, no unrelated remote tasks, old records compacted, malformed index rejected")
+
+    let pending = try localOnly.result()
+    try cleanup.commit(pending)
+    cleanup.go(.trash)
+    let still = LocalPreview.poster(id,in:store.cache)
+    let video = LocalPreview.movie(motion.hash,in:store.cache)
+    precondition(localOnly.cleanPreviews(in:store.cache,after:pending) && !LocalPreview.present(still))
+    try sample.write(to:still)
+    try sample.write(to:video)
+    precondition(localOnly.cleanPreviews(in:store.cache,after:pending))
+    precondition(LocalPreview.present(still) && !LocalPreview.present(video))
+    cleanup.resolveCleanup(nas.id,for:id)
+    precondition(LocalPreview.present(still) && cleanup.cat.current.pendingCleanup?[id]?.locations.count == 1)
+    cleanup.resolveCleanup(cloud.id,for:id)
+    precondition(!LocalPreview.present(still) && cleanup.cat.current.pendingCleanup == nil)
+    let compact = try store.load(false)!
+    precondition(compact.current.suppressedIDs == [id,motion.hash] && compact.current.pendingCleanup == nil)
+    print("PASS · only an existing poster survives open tasks, last confirmation removes it and preserves fingerprint")
     precondition((try? plan.stage(in:base)) == nil)
     try Data("change".utf8).write(to:paths[1])
     precondition((try? plan.stage(in:root)) == nil && paths.allSatisfy { fm.fileExists(atPath:$0.path) })
@@ -84,7 +133,6 @@ func exerciseTrashPurge(_ base:URL) async throws {
     print("PASS · purge checks trash, ownership, digest, symlinks, hard links and rollback")
 
     try store.save(value)
-    let defaults = UserDefaults(suiteName:"test-"+UUID().uuidString)!
     let m = try Model(store,sample:false,defaults:defaults)
     m.reviewTrash([id])
     precondition(m.trashPlan == nil)
@@ -110,7 +158,7 @@ func exerciseTrashPurge(_ base:URL) async throws {
     precondition(saved.sources[0].batches?.isEmpty == true && !fm.fileExists(atPath:preview.path))
     precondition(!fm.fileExists(atPath:clip.path))
     let found = try PropertyListDecoder().decode([String:PhotoAnalysis].self,from:Data(contentsOf:index))
-    precondition(Set(found.keys) == [other.hash] && saved.current.purgeHistory?[id]?.name == "test.jpg")
+    precondition(Set(found.keys) == [other.hash] && saved.current.pendingCleanup == nil && saved.current.purgeHistory == nil)
     precondition(paths.allSatisfy { !fm.fileExists(atPath:$0.path) })
     precondition((try? Data(contentsOf:outside)) == sample && fm.fileExists(atPath:folder.appendingPathComponent("other.png").path))
     let leftovers = try fm.contentsOfDirectory(atPath:store.originals.path)
@@ -124,17 +172,17 @@ func exerciseTrashPurge(_ base:URL) async throws {
     let scanned = try await ScannerEngine.scan(source,cache:store.cache,skipPreviews:saved.current.suppressedPreviews) { _ in }
     precondition(!fm.fileExists(atPath:preview.path))
     let incoming = ImportPlan(input:scanned,destination:after.sources[0],library:after)
-    precondition(incoming.rows[0].allowed && !incoming.rows[0].recommended && incoming.rows[0].previousDeletion != nil)
+    precondition(incoming.rows[0].allowed && !incoming.rows[0].recommended && incoming.rows[0].previouslyDeleted)
     let session = try await ImportSession.preview(input:source,output:saved.sources[0],library:saved,cache:store.cache) { _ in }
     let row = session.plan.rows[0]
-    precondition(row.allowed && !row.recommended && row.previousDeletion != nil && row.incoming.id == id)
+    precondition(row.allowed && !row.recommended && row.previouslyDeleted && row.incoming.id == id)
     precondition(ImportStage.stage(row,selected:[],report:nil) == .optional)
     let report = session.run([row.id]) { _ in }
     precondition(report.finished == [row.id])
     var again = saved
     let verified = try await ScannerEngine.scan(saved.sources[0],cache:store.cache) { _ in }
     try again.recordImport(plan:session.plan,report:report,destination:verified)
-    precondition(again.current.purgeHistory?[id]?.reimported != nil && again.assets().contains { $0.id == id })
+    precondition(!again.current.suppressedIDs.contains(id) && again.assets().contains { $0.id == id })
     precondition(fm.fileExists(atPath:preview.path))
     let duplicate = ImportPlan(input:scanned,destination:again.sources[0],library:again)
     precondition(duplicate.rows[0].kind == .duplicate && !duplicate.rows[0].allowed)
@@ -152,6 +200,6 @@ func exerciseTrashPurge(_ base:URL) async throws {
     precondition((try? demoPlan.stage(in:root)) == nil)
     sampleModel.confirmPurge(demoPlan)
     let reopened = try Model(store,sample:true,defaults:defaults)
-    precondition(reopened.all.count == 106 && !reopened.all.contains { ["400","405"].contains($0.id) })
+    precondition(reopened.all.count == demo.assets().count - 2 && !reopened.all.contains { ["400","405"].contains($0.id) })
     print("PASS · demo purge is simulated and stays removed after reopening")
 }

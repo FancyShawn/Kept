@@ -30,8 +30,8 @@ struct ImportDistribution:View {
 
         init(_ index:Int,_ target:Source?,macID:String,rows:[ImportRow]) {
             id = index
-            name = target?.name ?? "未分配"
-            icon = target == nil ? "exclamationmark.triangle" : (target?.id == macID ? "internaldrive" : "externaldrive")
+            name = target?.displayName ?? "未分配"
+            icon = target == nil ? "exclamationmark.triangle" : (target?.id == macID ? MacModel.current.symbol : "externaldrive")
             tint = target == nil ? .warn : ImportDistribution.color(index)
             bytes = HotDistribution.bytes(rows)
             let restored = rows.lazy.filter { $0.kind == .restore }.count
@@ -143,7 +143,7 @@ struct ImportMigrationNotice:View {
     }
 
     private func route(to target:HotTarget,index:Int,rows:[ImportRow]) -> some View {
-        let source = proposal.session.mac?.source.name ?? "Mac"
+        let source = proposal.session.mac?.source.displayName ?? MacModel.current.rawValue
         let amount = proposal.movedYears(rows)+"\(rows.count) 项旧原件 · "+sizeText(HotDistribution.bytes(rows))
         return HStack(spacing:7) {
             Image(systemName:"internaldrive").foregroundStyle(Color.accentInk)

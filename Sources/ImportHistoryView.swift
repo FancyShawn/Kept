@@ -8,6 +8,13 @@ struct ImportNoticeView:View {
         HStack(spacing:14) {
             Text((m.demo ? "演示库 · " : "") + (notice.withdrawn ? "已撤回" : (notice.restored ? "已恢复" : "已导入")) + " \(notice.count) 项")
                 .monospacedDigit()
+            if !notice.withdrawn, notice.count >= 3, let event = m.recentEvent(notice.batchID) {
+                Button("查看事件 · \(event.items.count) 项") {
+                    m.smartPage = .discover
+                    m.showCollection(event)
+                    m.dismissImportNotice()
+                }.foregroundStyle(Color.accentInk).help(event.title+"，可在预览后建为项目")
+            }
             Button(notice.withdrawn ? "恢复" : "撤回") { m.toggleImported(notice) }
                 .fontWeight(.semibold).foregroundStyle(Color.accentInk)
                 .help(notice.withdrawn ? "恢复本批素材在图库中的显示" : "从图库隐藏本批素材，保留文件")

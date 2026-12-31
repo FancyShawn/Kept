@@ -46,7 +46,17 @@ func exerciseHotPreview(_ root:URL) async throws {
     precondition(output.isAppOriginals(in:store.root) && empty.existingLocations.isEmpty)
     try empty.saveManagedStorage(keeping:[],adding:[],recentMonths:12,reserveBytes:5_000_000,years:3)
     precondition(empty.cat.sources.count == 1 && empty.cat.sources[0].id == output.id)
+    precondition(empty.cat.hotGroup?.scope == .recent && empty.cat.hotGroup?.years == 3)
+    let initialGroups = empty.cat.groups.map(\.id)
+    try empty.saveManagedStorage(keeping:[],adding:[],recentMonths:12,reserveBytes:5_000_000,years:3,scope:.all)
     let m = try Model(store,sample:false,defaults:defaults)
+    precondition(m.cat.hotGroup?.scope == .all && m.cat.hotGroup?.id == output.groupID)
+    try m.saveManagedStorage(keeping:[],adding:[],recentMonths:12,reserveBytes:5_000_000,years:3)
+    precondition(m.cat.hotGroup?.scope == .all && m.cat.groups.map(\.id) == initialGroups)
+    try m.saveManagedStorage(keeping:[],adding:[],recentMonths:12,reserveBytes:5_000_000,years:5,scope:.recent)
+    precondition(m.cat.hotGroup?.scope == .recent && m.cat.hotGroup?.years == 5)
+    precondition(m.cat.groups.map(\.id) == initialGroups && m.cat.sources.map(\.id) == [output.id])
+    print("PASS · full and recent hot-layer coverage survive reopening without creating extra groups")
     precondition(!m.hotSetupRequired && m.cat.hotSettings?.memberIDs == [output.id])
     precondition(m.cat.hotSettings?.recentMonths == 12 && m.cat.hotSettings?.reserveBytes == 5_000_000)
     var next = m.cat
@@ -63,6 +73,13 @@ func exerciseHotPreview(_ root:URL) async throws {
     precondition(m.cat.hotSettings?.diskIDs == [disk.id])
     let session = try await HotSession.preview(from:input,library:m.cat,cache:store.cache) { _ in }
     precondition(session.targets.count == 1 && session.skipped.count == 1 && session.targets.first?.id == output.id)
+    var indexed = m.cat
+    indexed.sources[indexed.sources.firstIndex(where:{ $0.id == disk.id })!].copies = session.plan.input.copies
+    let conflict = try await HotSession.preview(from:input,library:indexed,cache:store.cache,only:output.id) { _ in }
+    precondition(conflict.plan.rows.count == 1 && conflict.plan.rows[0].kind == .review)
+    precondition(!conflict.plan.rows[0].allowed && conflict.choices.isEmpty)
+    precondition(conflict.distribute([conflict.plan.rows[0].id],balance:true).incoming.isEmpty)
+    print("PASS · offline managed originals cannot be copied to another hot-layer location")
     let selected = Set(session.plan.rows.filter(\.recommended).map(\.id))
     let allocation = session.distribute(selected,balance:true)
     precondition(selected.count == 1 && allocation.unplaced.isEmpty && allocation.moveCount == 0)
@@ -92,4 +109,24 @@ func exerciseHotPreview(_ root:URL) async throws {
     precondition(revised.targets[0].source.copies[0].id == digest && revised.plan.rows[0].kind != .duplicate)
     print("PASS · same-size Finder replacement invalidates the hot-volume fingerprint cache")
     print("PASS · real capacity preview, checked single-disk import, cached thumbnail and repeat deduplication")
+}
+
+func exerciseMacModels() {
+    for (name,expected) in [("Mac mini (2024)",MacModel.mini), ("Macmini8,1",.mini),
+                            ("Mac Studio (2025)",.studio), ("iMac (24-inch, 2023)",.iMac),
+                            ("iMacPro1,1",.iMacPro), ("MacPro7,1",.pro),
+                            ("MacBook Pro (14-inch, Nov 2023)",.bookPro), ("MacBookAir10,1",.air),
+                            ("MacBook10,1",.book), ("Mac15,6",.unknown), ("",.unknown)] {
+        precondition(MacModel.family(name) == expected)
+    }
+    precondition(MacModel.mini.symbol == "macmini" && MacModel.studio.symbol == "macstudio")
+    precondition(MacModel.unknown.rawValue == "这台 Mac")
+    var source = Source(name:"Mac 本机",groupID:.local,medium:.mac,managedLocation:.app)
+    precondition(source.displayName == MacModel.current.rawValue && source.name == "Mac 本机")
+    precondition(source.symbol == MacModel.current.symbol)
+    source.name = "工作照片"
+    precondition(source.displayName == "工作照片")
+    let disk = Source(name:"Mac 本机",groupID:.local,path:"/Volumes/Travel/My.photoslibrary",medium:.disk)
+    precondition(disk.displayName == disk.name && disk.photoDeviceName == "Travel")
+    print("PASS · local Mac model, desktop and laptop symbols, fallback and unchanged storage names")
 }

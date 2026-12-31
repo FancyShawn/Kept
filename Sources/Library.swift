@@ -20,6 +20,7 @@ struct Source: Codable, Identifiable {
         previousCopies = history.isEmpty ? nil : history
     }
     var inventory: Inventory?
+    var listingOnly:Bool?
     var annualChecks: [Int:ManualRun]?
     var uploadLayout:UploadLayout?
     var medium: Medium?
@@ -31,8 +32,19 @@ struct Source: Codable, Identifiable {
     var folderRules:[String:FolderRule]?
     var managedLocation:ManagedLocation?
     var appleLibraryID:String?
+    var appleTrash:[AppleTrashItem]?
+    // Live external index only. A cloud-evicted original still has a known
+    // content ID, even after its former metadata has been discarded.
+    var appleMatches:[String:String]?
     var isManagedOriginals:Bool { managedLocation != nil }
-    var symbol: String { isApplePhotos ? "photo.on.rectangle.angled" : (medium ?? .folder).icon }
+    var displayName:String {
+        managedLocation == .app && name == "Mac 本机" ? MacModel.current.rawValue : name
+    }
+    var symbol:String {
+        if isApplePhotos { return "photo.on.rectangle.angled" }
+        if managedLocation == .app { return MacModel.current.symbol }
+        return (medium ?? .folder).icon
+    }
 }
 
 struct Component: Codable, Hashable {
@@ -82,12 +94,16 @@ struct Asset: Identifiable {
     var favorite: Bool
     var deleted: Date?
     var releasedIDs: Set<String>
+    var appleControlled:Bool {
+        locations.contains { $0.source.isApplePhotos } && !locations.contains { $0.source.isManagedOriginals }
+    }
     var released: Bool { !releasedIDs.isEmpty }
     var groups: [StorageGroup]
     var origin: String
     var inPhone: Bool
     var conflict: Bool
     var sample: Bool
+    var independentArchives = [GroupID:Set<GroupID>]()
     var unchecked = Set<GroupID>()
     var listedSources = Set<String>()
     var inventoryHits = [GroupID:InventoryHit]()
@@ -115,6 +131,7 @@ struct Catalog: Codable {
     enum CodingKeys:String,CodingKey { case format,demo,libraries,workspaceID,devices,activeIndex }
     let format = "kept-catalog-1"
     var demo:Bool
+    var migratedDeletions = false
     var workspaceID = UUID()
     var activeIndex = 0
     var libraries:[AssetLibrary]
@@ -134,6 +151,10 @@ struct Catalog: Codable {
         workspaceID = try data.decode(UUID.self,forKey:.workspaceID)
         libraries = try data.decode([AssetLibrary].self,forKey:.libraries)
         for i in libraries.indices {
+            if libraries[i].purgeHistory != nil {
+                libraries[i].migrateDeletions(demo:demo)
+                migratedDeletions = true
+            }
             libraries[i].normalizeProjects()
             if !demo { libraries[i].removeUnusedBackupDefaults() }
         }
@@ -155,6 +176,8 @@ struct Catalog: Codable {
 
     func assets() -> [Asset] {
         guard photoLibrary else { return [] }
+        let groups = activeStorageGroups
+        let archivePeers = independentArchives
         let memberships = ProjectIndex(self)
         let suppressed = current.suppressedIDs
         let sources = self.sources.map { original -> Source in
@@ -220,11 +243,11 @@ struct Catalog: Codable {
             var asset = Asset(id: id, locations: list, files: components, day: first.day, place: first.place,
                          favorite: favorites.contains(id) || (current.unstarredApplePhotos?.contains(id) != true && list.contains { $0.copy.applePhoto?.favorite == true }), deleted: deleted[id], releasedIDs: releasedMedia[id] ?? [],
                          groups:groups,origin:origin,inPhone:phone,
-                         conflict: uncertain, sample: demo, unchecked:unchecked)
+                         conflict: uncertain, sample: demo, independentArchives:archivePeers, unchecked:unchecked)
             if asset.kind == .photo {
                 asset.nameHint = list.lazy.compactMap { ImageHint.name($0.copy.primary) }.first
             }
-            asset.resolveDate(manual:current.yearOverrides?[id])
+            asset.resolveDate(manual:current.yearOverrides?[id],migrated:current.migratedPhotoDays?[id])
             memberships.apply(to:&asset)
             for index in indexes {
                 if index.source.activeManual(asset.year) == nil, let group = group(index.source.groupID), let hit = index.match(asset,group:group,ambiguous:ambiguous) {
@@ -268,12 +291,19 @@ struct Catalog: Codable {
 
     func validateLibrary() throws {
         try validatePolicies()
+        for (id,item) in current.pendingCleanup ?? [:] {
+            guard current.suppressedIDs.contains(id), !item.locations.isEmpty,
+                  demo ? Int(id) != nil : id.utf8.count == 64 && id.allSatisfy(\.isHexDigit)
+            else { throw CatalogError("待清理项目无效。") }
+        }
         let identifiers = appleSources.compactMap(\.appleLibraryID)
         guard Set(identifiers).count == identifiers.count else { throw CatalogError("Apple 照片图库重复。") }
         for source in appleSources {
             guard isMainLibrary, !demo, !source.isManagedOriginals, !source.remote,
                   source.path.lowercased().hasSuffix(".photoslibrary"), source.inventory == nil,
                   UUID(uuidString:source.appleLibraryID ?? "") != nil,
+                  (source.appleTrash ?? []).allSatisfy({ UUID(uuidString:$0.uuid) != nil && $0.hash.count == 64 && $0.hash.allSatisfy(\.isHexDigit) }),
+                  (source.appleMatches ?? [:]).allSatisfy({ UUID(uuidString:$0.key) != nil && $0.value.count == 64 && $0.value.allSatisfy(\.isHexDigit) }),
                   source.copies.allSatisfy({ $0.applePhoto != nil }) else { throw CatalogError("Apple 照片来源无效。") }
         }
         try validateProjects()
@@ -311,7 +341,7 @@ struct Catalog: Codable {
         // A custom demo snapshot can have its own assets. Only expand the
         // shipped library, identified by its original scene IDs.
         let existing = sources.flatMap(\.copies)
-        var known = Set(existing.map(\.id)).union(current.removedSamples ?? [])
+        var known = Set(existing.map(\.id)).union(current.suppressedIDs)
         guard Set(["0","3","6","14","22","28"]).isSubset(of:known) else { return false }
         let originalCount = known.count
         let disk = sources.firstIndex { $0.medium == .disk } ?? mac
@@ -362,7 +392,8 @@ struct Catalog: Codable {
                    stem:stem,location:mac,backup:false)
         }
         for (index,copies) in additions { sources[index].copies += copies }
-        return known.count != originalCount
+        let upgraded = addCleanupDemoCopies(mac:mac,nas:nas,reduced:reduced)
+        return upgraded || known.count != originalCount
     }
 
     static func example(year: Int) -> Catalog {

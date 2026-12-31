@@ -32,7 +32,7 @@ struct HotTarget {
         try library.checkDisk(at:source.path)
         try LocalImport.validate(source,library:library)
         guard URL(fileURLWithPath:source.path,isDirectory:true).resolvingSymlinksInPath().path == source.path
-        else { throw CatalogError("目录发生变化，请重新设置热存储。") }
+        else { throw CatalogError("目录发生变化，请重新设置原件存储。") }
         try DeviceMetadata.requireIdentity(for:source.path,catalog:library)
     }
 }
@@ -68,12 +68,23 @@ struct HotSession {
     static func preview(from incoming:Source?,library:Catalog,cache:URL,project:MediaProject? = nil,only:String? = nil,localInputOnly:Bool = false,
                         progress:@escaping @Sendable (String)->Void) async throws -> HotSession {
         guard !library.demo, let settings = library.hotSettings else {
-            throw CatalogError("请先在存储管理中设置热存储。")
+            throw CatalogError("请先在存储管理中设置原件存储。")
         }
         let previews = try StagedPreviews(cache:cache)
         let input:DirectoryIdentity?
         var src:Source
-        if let incoming {
+        if let incoming, incoming.isApplePhotos {
+            guard let registered = library.appleSources.first(where:{ $0.id == incoming.id }),
+                  registered.appleLibraryID == incoming.appleLibraryID, registered.diskUUID == incoming.diskUUID,
+                  let mounted = registered.mountedPhotos(MountedDisk.list()),
+                  !DirectoryIdentity.overlaps(cache.deletingLastPathComponent().path,mounted.path)
+            else { throw CatalogError("找不到关联的 Apple 照片图库，请确认图库和硬盘已接入。") }
+            progress("正在核对「\(mounted.name)」中的原件…")
+            let package = try ApplePackage(mounted)
+            input = package.identity
+            src = try package.migrationSource(mounted)
+            guard !src.copies.isEmpty else { throw CatalogError("没有可迁移的项目，请先同步这个图库。") }
+        } else if let incoming {
             let path = incoming.path
             if localInputOnly && !library.canAutoInspect(incoming) { throw ImportAccessRequired() }
             guard !DeviceMetadata.isReservedPath(path), !ManagedLocation.insidePackage(path),
@@ -89,7 +100,7 @@ struct HotSession {
             if let input { close(try input.openCurrent()) }
         } else {
             input = nil
-            src = Source(name:"优化存储空间",groupID:.local)
+            src = Source(name:"将 Mac 原件移至移动硬盘",groupID:.local)
         }
         var targets = [HotTarget]()
         var skipped = [String]()
@@ -97,14 +108,14 @@ struct HotSession {
             try Task.checkCancellation()
             guard let source = library.sources.first(where:{ $0.id == id }) else { continue }
             if let input, DirectoryIdentity.overlaps(input.path,source.path) {
-                skipped.append(source.name+" 与来源重叠，仅作来源")
+                skipped.append(source.displayName+" 与来源重叠，仅作来源")
                 continue
             }
             do {
                 let support = cache.deletingLastPathComponent()
                 guard source.isAppOriginals(in:support) ||
                         (source.managedLocation == .package && !DirectoryIdentity.overlaps(source.path,support.path))
-                else { throw CatalogError("图库位置已变，请重新设置热存储。") }
+                else { throw CatalogError("图库位置已变，请重新设置原件存储。") }
                 try HotTarget.check(source,in:library)
                 let identity = try DirectoryIdentity(source.path)
                 guard !targets.contains(where:{ $0.identity.device == identity.device }) else {
@@ -113,20 +124,20 @@ struct HotSession {
                 guard !(input?.device == identity.device && input?.inode == identity.inode) else {
                     throw CatalogError("与来源或管理目录重叠")
                 }
-                progress("核对 "+source.name+" 的文件清单…")
+                progress("核对 "+source.displayName+" 的文件清单…")
                 let scanned = try await ScannerEngine.scan(source,cache:previews.root,forImport:true,reuseCache:cache,reuseLocalIndex:true) {
-                    progress(source.name+" · "+$0)
+                    progress(source.displayName+" · "+$0)
                 }
                 let space = try HotTarget.space(identity)
                 let reserve = id == settings.macID ? settings.reserveBytes : space.total / 20
                 targets.append(HotTarget(source:scanned,identity:identity,
                         volume:.init(id:id,total:space.total,free:space.free,reserve:reserve)))
             } catch is CancellationError { throw CancellationError() }
-              catch { skipped.append(source.name+" · "+error.localizedDescription) }
+              catch { skipped.append(source.displayName+" · "+error.localizedDescription) }
         }
-        guard !targets.isEmpty else { throw CatalogError("没有可写入的热存储位置。"+skipped.joined(separator:"；")) }
+        guard !targets.isEmpty else { throw CatalogError("没有可写入的原件位置。"+skipped.joined(separator:"；")) }
         if input == nil && !targets.contains(where:{ $0.id == settings.macID }) {
-            throw CatalogError("Mac 原件库不可用，请检查热存储设置。")
+            throw CatalogError("Mac 原件库不可用，请检查存储设置。")
         }
         try Task.checkCancellation()
         // Staging the last disk's posters can change the Mac's available space.
@@ -156,6 +167,15 @@ struct HotSession {
         let options = targets.map { ImportPlan(input:source,destination:$0.source,library:catalog,project:project) }
         var choices = [UUID:[String:ImportRow]]()
         var rows = [ImportRow]()
+        // A disconnected or explicitly unselected managed disk still owns
+        // its indexed copies. Do not create a second original automatically.
+        let scannedIDs = Set(targets.map(\.id))
+        var otherManaged = Set<String>()
+        for location in catalog.sources where location.isManagedOriginals && !scannedIDs.contains(location.id) {
+            for copy in location.copies {
+                for part in copy.files where part.ext != "XMP" { otherManaged.insert(part.hash) }
+            }
+        }
         for i in options[0].rows.indices {
             let variants = options.map { $0.rows[i] }
             let anchor = variants.first { $0.anchor != nil && $0.allowed }
@@ -163,6 +183,12 @@ struct HotSession {
             let particular = variants.first { $0.anchor != nil && !$0.allowed }
             let restore = variants.first { $0.kind == .restore }
             let sample = blocked ?? restore ?? anchor ?? particular ?? variants.first(where:\.allowed) ?? variants[0]
+            // Check only new physical writes. A restore or supplement that
+            // reuses an existing primary file does not duplicate that primary.
+            if sample.writes.contains(where:{ $0.part.ext != "XMP" && otherManaged.contains($0.part.hash) }) {
+                rows.append(ImportRow(incoming:sample.incoming,kind:.review,detail:"其他设备已记录此原件，请接入对应设备并重新检查。"))
+                continue
+            }
             rows.append(sample)
             guard sample.allowed else { continue }
             for (target,var row) in zip(targets,variants) where row.allowed && row.kind == sample.kind {
@@ -176,7 +202,13 @@ struct HotSession {
         }
         self.choices = choices
         self.plan = ImportPlan(input:source,destination:targets[0].source,rows:rows,project:project)
-        let movement = Self.movable(catalog,targets:targets,macID:settings.macID,cutoff:recentSince,choices:choices)
+        if source.isApplePhotos {
+            // Copy only the selected originals. No rebalancing of unrelated files.
+            candidates = []
+            transfers = [:]
+            return
+        }
+        let movement = Self.movable(catalog,targets:targets,macID:settings.macID,cutoff:recentSince,choices:choices,unscanned:otherManaged)
         candidates = movement.items
         transfers = movement.options
     }
@@ -233,14 +265,15 @@ private extension HotSession {
     // may leave the Mac. Excluded folders, uncertain dates/pairs, and a project's
     // keep-local flag are stronger than the recency policy.
     static func movable(_ library:Catalog,targets:[HotTarget],macID:String,cutoff:String,
-                        choices:[UUID:[String:ImportRow]]) -> (items:[HotAllocator.Item], options:[UUID:[String:ImportRow]]) {
+                        choices:[UUID:[String:ImportRow]],unscanned:Set<String>) -> (items:[HotAllocator.Item], options:[UUID:[String:ImportRow]]) {
         guard let mac = targets.first(where:{ $0.id == macID }), targets.count > 1,
               let registered = library.sources.first(where:{ $0.id == macID }), !registered.copies.isEmpty else { return ([],[:]) }
         let others = targets.filter { $0.id != macID }
         let byHash = Dictionary(grouping:mac.source.copies,by:\.id)
         let tracked = Dictionary(grouping:registered.catalogView.copies,by:\.id)
         var occupied = [String:Set<String>]()
-        var present = [String:Set<String>]()
+        var present = unscanned
+        var sidecars = [String:Set<String>]()
         for target in others {
             let files = target.source.copies.flatMap(\.files)
             occupied[target.id] = Set(files.map { $0.stem.lowercased() })
@@ -249,7 +282,8 @@ private extension HotSession {
                     for file in batch.files { occupied[target.id,default:[]].insert((file.file as NSString).deletingPathExtension.lowercased()) }
                 }
             }
-            present[target.id] = Set(files.map(\.hash))
+            present.formUnion(files.lazy.filter { $0.ext != "XMP" }.map(\.hash))
+            sidecars[target.id] = Set(files.lazy.filter { $0.ext == "XMP" }.map(\.hash))
         }
         for variants in choices.values {
             for (id,row) in variants where id != macID {
@@ -267,6 +301,7 @@ private extension HotSession {
                   Set(copy.files.map(\.hash)) == Set(asset.files.map(\.hash)),
                   copy.files.allSatisfy({ $0.size > 0 && $0.stem == copy.files[0].stem }),
                   Set(copy.files.map(\.ext)).count == copy.files.count,
+                  !copy.files.contains(where:{ $0.ext != "XMP" && present.contains($0.hash) }),
                   registered.ruleForFile(copy.primary) == .year else { continue }
             let id = UUID()
             var allowed = [String]()
@@ -274,7 +309,7 @@ private extension HotSession {
                 let archive = library.archiveRule(target.source)
                 let project = asset.project?.name
                 guard let prefix = archive.relativeDirectory(asset.year,project:project),
-                      !copy.files.contains(where:{ present[target.id]?.contains($0.hash) == true }) else { continue }
+                      !copy.files.contains(where:{ $0.ext == "XMP" && sidecars[target.id]?.contains($0.hash) == true }) else { continue }
                 let suffix = archive.suffix(copy.primary,project:project)
                 let stem = UploadLayout.join(prefix,(suffix as NSString).deletingPathExtension)
                 let writes = copy.files.map { Addition(part:$0,relative:stem+"."+($0.file as NSString).pathExtension) }

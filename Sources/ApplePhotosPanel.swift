@@ -11,11 +11,11 @@ struct ImportButton:View {
             }.help("从文件夹导入，去重并复制到 Mac 或移动硬盘")
             Rectangle().fill(Color.onAccent.opacity(0.32)).frame(width:1,height:18)
             Menu {
-                Button { m.importing = true } label:{ Label("从文件夹导入…",systemImage:"folder") }
-                Button { m.chooseApplePhotos() } label:{ Label("接入 Apple 照片…",systemImage:"photo.on.rectangle.angled") }
+                Button { m.importing = true } label:{ Label("从文件夹导入",systemImage:"folder") }
+                Button { m.chooseApplePhotos() } label:{ Label("接入 Apple 照片",systemImage:"photo.on.rectangle.angled") }
                     .disabled(m.demo)
                 Divider()
-                Button { m.showPhotoSync() } label:{ Label("同步 Apple 照片…",systemImage:"arrow.triangle.2.circlepath") }
+                Button { m.showPhotoSync() } label:{ Label("同步 Apple 照片",systemImage:"arrow.triangle.2.circlepath") }
                     .disabled(m.demo || m.cat.appleSources.isEmpty)
             } label:{
                 Image(systemName:"chevron.down")
@@ -90,7 +90,7 @@ struct ApplePhotosPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             Text(adding ? "接入 Apple 照片" : "同步 Apple 照片").font(.system(size:22,weight:.semibold))
-            Text("读取照片、视频、收藏和相册，缓存可用的预览。原件保留在原图库，不会写回「照片」。")
+            Text(adding ? "读取照片、视频、收藏和相册，缓存可用的预览。原件保留在原图库，不会写回「照片」。" : "同步收藏、相册和删除状态。仅由「照片」管理的项目会跟随原图库移除，不会删除在册原件。")
                 .foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
             if !adding {
                 Toggle("全选在线图库",isOn:Binding(get:{ !online.isEmpty && chosen == online },
@@ -191,9 +191,14 @@ struct ApplePhotosPanel:View {
                     try next.mergeApplePhotos(result)
                     try m.commit(next)
                     m.previewRevision += 1
-                    let favorites = result.copies.filter { $0.applePhoto?.favorite == true }.count
-                    let absent = result.copies.filter { $0.applePhoto?.local != true }.count
-                    report.append("「\(source.name)」已同步 \(result.copies.count) 项，收藏 \(favorites) 项"+(absent > 0 ? "，\(absent) 项未找到完整本地原件" : ""))
+                    let copies = result.copies.filter { !excluded.contains($0.id) }
+                    let favorites = copies.filter { $0.applePhoto?.favorite == true }.count
+                    let absent = copies.filter { $0.applePhoto?.local != true }.count
+                    let recent = m.appleTrash.filter { $0.sourceID == source.id }.count
+                    var summary = "「\(source.name)」已同步 \(copies.count) 项，收藏 \(favorites) 项"
+                    if recent > 0 { summary += "，最近删除 \(recent) 项" }
+                    if absent > 0 { summary += "，\(absent) 项未找到完整本地原件" }
+                    report.append(summary)
                 } catch is CancellationError {
                     report.append("已停止，未完成的图库保留上次记录。")
                     break
@@ -206,33 +211,92 @@ struct ApplePhotosPanel:View {
     }
 }
 
-struct AppleLocationRow:View {
+// All locations on a device share one set of trailing columns. Keep
+// browsing available offline, and require an explicit action for any I/O.
+struct LocalLocationRow:View {
     @ObservedObject var m:Model
     let source:Source
     @State private var removing = false
+    private var photos:Bool { source.isApplePhotos }
+    private var title:String { photos ? source.name : "在册原件" }
+    @State private var hovering = false
+    @State private var totals:Totals?
+    private struct Totals {
+        var count = 0
+        var bytes:Int64 = 0
+        var unavailable = 0
+        init(_ source:Source,hidden:Set<String>) {
+            var seen = Set<String>()
+            for copy in source.catalogView.copies where !hidden.contains(copy.id) {
+                if seen.insert(copy.id).inserted { count += 1 }
+                if copy.applePhoto?.local == false { unavailable += 1 }
+                else { bytes += copy.files.reduce(Int64(0)) { $0+$1.size } }
+            }
+        }
+    }
+    private static let photosIcon = NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Photos")
+        .map { NSWorkspace.shared.icon(forFile:$0.path) }
+    private static let keptIcon = Bundle.main.url(forResource:"KeptMark",withExtension:"png").flatMap { NSImage(contentsOf:$0) }
+    @ViewBuilder private var icon:some View {
+        if let image = photos ? Self.photosIcon : Self.keptIcon {
+            Image(nsImage:image).resizable().interpolation(.high).scaledToFit()
+                .frame(width:photos ? 30 : 21,height:photos ? 30 : 21)
+        } else {
+            Image(systemName:photos ? source.symbol : "archivebox").font(.system(size:18)).foregroundStyle(Color.accentInk)
+        }
+    }
     var body:some View {
         let online = source.mountedPhotos(m.disks) != nil
-        HStack(spacing:12) {
-            Image(systemName:source.symbol).frame(width:28).foregroundStyle(Color.accentInk)
-            VStack(alignment:.leading,spacing:4) {
-                Text(source.name).fontWeight(.medium)
-                Text("Apple 照片 · 同步于 "+source.scanned.formatted(date:.numeric,time:.shortened))
-                    .font(.caption).foregroundStyle(Color.muted)
-            }.lineLimit(1).help(source.path)
-            Spacer()
-            Text("\(source.copies.count) 项").monospacedDigit().foregroundStyle(Color.muted)
-            Text(online ? "在线" : "离线").foregroundStyle(online ? Color.accentInk : .muted).frame(width:82)
-            Button("同步…") { m.showPhotoSync(only:source.id) }
-                .disabled(!online).foregroundStyle(online ? Color.accentInk : .muted)
-            Button("查看") { m.go(.all,source:source.id) }.foregroundStyle(Color.accentInk)
-            Menu {
-                Button("解除关联…") { removing = true }
-            } label:{ Image(systemName:"ellipsis.circle") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("管理"+source.name)
-        }.frame(height:56)
-            .alert("解除「\(source.name)」的关联？",isPresented:$removing) {
-                Button("取消",role:.cancel) {}
-                Button("解除关联") { m.perform { try m.withdrawDirectory(source.id) } }
-            } message:{ Text("仅移除在册中的来源记录，不会更改 Apple 照片或删除原件。可从「已有位置」恢复最近一次撤回。") }
+        HStack(spacing:14) {
+            Button { m.go(.all,source:source.id) } label:{
+                HStack(spacing:14) {
+                    icon.frame(width:30,height:30)
+                    Text(title).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                    if photos {
+                        Text("上次同步 "+source.scanned.formatted(.relative(presentation:.named).locale(Locale(identifier:"zh_CN"))))
+                            .font(.system(size:12)).foregroundStyle(Color.muted).lineLimit(1).layoutPriority(-1)
+                            .help(source.scanned.formatted(date:.numeric,time:.shortened))
+                    }
+                    Spacer(minLength:0)
+                    if let totals {
+                        Text("\(totals.count) 项").frame(minWidth:64,alignment:.trailing)
+                        Text(totals.unavailable > 0 ? "\(totals.unavailable) 项未下载" : totals.count == 0 ? "—" : sizeText(totals.bytes))
+                            .frame(width:108,alignment:.trailing).help("上次记录的本地原件大小，不含图库缓存")
+                    }
+                    Text("查看").foregroundStyle(Color.accentInk).padding(.leading,22)
+                }.monospacedDigit().frame(minHeight:52).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("查看"+title).help(source.path)
+            ZStack {
+                if photos {
+                    Menu {
+                        Button("同步") { m.showPhotoSync(only:source.id) }.disabled(!online)
+                        Button("迁移到在册") { m.migrateApplePhotos(source) }
+                            .disabled(!online || source.copies.isEmpty)
+                        Divider()
+                        Button("解除关联") { removing = true }
+                    } label:{
+                        HStack(spacing:4) {
+                            Text("管理")
+                            Image(systemName:"chevron.down").font(.caption2)
+                        }.foregroundStyle(Color.accentInk).frame(width:52,height:26).contentShape(Rectangle())
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .disabled(m.importWorking || m.busy)
+                        .accessibilityLabel("管理"+source.name).help("同步、迁移或解除关联")
+                }
+            }.frame(width:54,height:28)
+        }.background(hovering ? Color.surface : .clear,in:RoundedRectangle(cornerRadius:9))
+        .onHover { hovering = $0 }
+        .task(id:m.cat.current.revision) {
+            let hidden = Set(m.cat.deleted.keys).union(photos ? m.cat.current.suppressedIDs : [])
+            let input = source
+            let summary = await Task.detached(priority:.utility) { Totals(input,hidden:hidden) }.value
+            if !Task.isCancelled { totals = summary }
+        }
+        .alert("解除「\(source.name)」的关联？",isPresented:$removing) {
+            Button("取消",role:.cancel) {}
+            Button("解除关联") { m.perform { try m.withdrawDirectory(source.id) } }
+        } message:{
+            Text("仅在这个图库中的照片将从在册消失。已迁移的照片仍在在册，Apple 照片中的原件也会保留。")
+        }
     }
 }

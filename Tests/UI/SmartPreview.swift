@@ -66,6 +66,12 @@ import AppKit
                         let rep = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
                         host.cacheDisplay(in:host.bounds,to:rep)
                         try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/smart-preview.png"))
+                        model.smartPage = .cleanup
+                        try await Task.sleep(for:.milliseconds(450))
+                        host.layoutSubtreeIfNeeded()
+                        let cleanup = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
+                        host.cacheDisplay(in:host.bounds,to:cleanup)
+                        try cleanup.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/insights-cleanup.png"))
                         let index = model.photoIndex
                         print("Analyzed",index.photos.count,"groups",index.groups,"missing",index.missing,"failed",index.failed)
                         for group in index.groups {
@@ -76,7 +82,7 @@ import AppKit
                         let tags = Set(index.photos.values.flatMap(\.tags))
                         print("Tags",tags.count,tags.sorted(),"bursts",sets.filter(\.burst).count,
                               "compressed",sets.filter { !$0.compressed.isEmpty }.count,"unpicked",sets.filter(\.unpicked).count)
-                        guard model.all.count == 108, index.photos.count == 103, index.failed == 0, index.missing == 0,
+                        guard model.all.count == 109, index.photos.count == 103, index.failed == 0, index.missing == 0,
                               index.groups.count == 19, index.members.count == 43,
                               sets.filter(\.burst).count == 4, sets.filter({ !$0.compressed.isEmpty }).count == 15,
                               Set(["0","3","14","6"]).isSubset(of:index.groups.compactMap(\.first)),
@@ -143,29 +149,29 @@ import AppKit
                         try model.commit(remote)
                         let purge = try TrashPlan(["32","405"],in:model.cat)
                         try model.commit(purge.result())
-                        let history = NSHostingView(rootView:PurgeHistoryView(m:model))
+                        let history = NSHostingView(rootView:PendingCleanupView(m:model,pending:.constant(true)))
                         history.frame = NSRect(x:0,y:0,width:670,height:500)
                         window.contentView = history
                         try await Task.sleep(for:.milliseconds(360))
                         history.layoutSubtreeIfNeeded()
                         let list = history.bitmapImageRepForCachingDisplay(in:history.bounds)!
                         history.cacheDisplay(in:history.bounds,to:list)
-                        try list.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/demo-history.png"))
+                        try list.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/demo-cleanup.png"))
                         let flow = ImportFlow()
                         flow.sample(model)
                         guard let item = flow.rows.first(where:{ $0.incoming.id == "405" }),
-                              item.allowed, item.previousDeletion != nil, !flow.selected.contains(item.id),
-                              let record = model.cat.current.purgeHistory?["32"], record.pending,
+                              item.allowed, item.previouslyDeleted, !flow.selected.contains(item.id),
+                              let record = model.cat.current.pendingCleanup?["32"],
                               record.locations.values.contains(where:{ !$0.paths.isEmpty }) else {
-                            throw CatalogError("删除记录或再导入状态有误")
+                            throw CatalogError("待清理或再导入状态有误")
                         }
                         flow.toggleSuggested()
                         guard !flow.selected.contains(item.id) else { throw CatalogError("全选不应包含曾删除的素材") }
                         flow.toggle(item)
                         flow.run(model)
-                        guard model.cat.current.purgeHistory?["405"]?.reimported != nil,
+                        guard !model.cat.current.suppressedIDs.contains("405"),
                               model.all.contains(where:{ $0.id == "405" }) else { throw CatalogError("手动重新导入失败") }
-                        print("PASS · text history, pending copies, safe select-all and explicit reimport")
+                        print("PASS · pending copies, safe select-all and explicit reimport")
                         try fm.removeItem(at:root)
                         exit(0)
                     } catch { print(error); exit(1) }

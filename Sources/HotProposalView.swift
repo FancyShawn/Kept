@@ -15,11 +15,11 @@ struct HotProposalView:View {
     private var allocation:HotDistribution { proposal.plan(balance) }
     private var session:HotSession { proposal.session }
     private var optimizing:Bool { session.optimizing }
-    private var title:String { optimizing ? "优化存储空间" : "存储分配明细" }
+    private var title:String { optimizing ? "将本机原件移至移动硬盘" : "存储分配明细" }
     private var summary:String {
         if optimizing {
             let reserve = session.settings.reserveBytes
-            return "Mac 预留 "+sizeText(reserve)+" · 只在低于预留时转移较早的素材"
+            return "本机预留 "+sizeText(reserve)+" · 只在低于预留时转移较早的素材"
         }
         return proposal.actions+" · "+sizeText(proposal.bytes)+" · 来源文件保留在原处"
     }
@@ -42,7 +42,7 @@ struct HotProposalView:View {
                 Text("有 \(allocation.unplaced.count) 项（"+sizeText(HotDistribution.bytes(allocation.unplaced))+"）放不下。请接入硬盘或调整选择。")
                     .foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
             } else if allocation.moveCount > 0 {
-                Label("先迁移 \(allocation.moveCount) 项（"+sizeText(allocation.moveBytes)+"）。逐项核验并登记副本后移除 Mac 原件，撤回导入不会移回这些原件。",systemImage:"arrow.right.arrow.left")
+                Label("先迁移 \(allocation.moveCount) 项（"+sizeText(allocation.moveBytes)+"）。逐项核验并登记副本后移除本机原件，撤回导入不会移回这些原件。",systemImage:"arrow.right.arrow.left")
                     .foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
             }
             Divider()
@@ -64,7 +64,7 @@ struct HotProposalView:View {
     private var overview:some View {
         VStack(alignment:.leading,spacing:12) {
             if optimizing && allocation.moveCount == 0 {
-                Label((session.mac?.volume.room ?? 0) >= 0 ? "Mac 已有足够预留空间。" :
+                Label((session.mac?.volume.room ?? 0) >= 0 ? "本机可用空间已达到预留值，无需迁移。" :
                         "暂无可安全迁移的原件。请接入已配置的移动硬盘后再试。",systemImage:"info.circle")
                     .foregroundStyle(Color.accentInk).fixedSize(horizontal:false,vertical:true)
             }
@@ -81,7 +81,7 @@ struct HotProposalView:View {
             if let project = session.plan.selectedProject {
                 Text("实际写入的素材将归入「"+project.name+"」，替换原项目归属。").foregroundStyle(Color.muted)
             }
-            Text("按完整素材分配。Mac 优先保留最近 \(session.settings.recentMonths) 个月的原件，移动硬盘预留 5%。实际可用空间将在写入前复核。")
+            Text("按完整素材分配。本机优先保留最近 \(session.settings.recentMonths) 个月的原件，移动硬盘预留 5%。实际可用空间将在写入前复核。")
                 .font(.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
         }.padding(.trailing,6)
     }
@@ -96,7 +96,7 @@ struct HotProposalView:View {
         let used = min(1,max(0,1-Double(after)/Double(max(1,volume.total))))
         return VStack(alignment:.leading,spacing:9) {
             HStack {
-                Label(target.source.name,systemImage:isMac ? "internaldrive" : "externaldrive").fontWeight(.semibold)
+                Label(target.source.displayName,systemImage:isMac ? MacModel.current.symbol : "externaldrive").fontWeight(.semibold)
                 Spacer()
                 Text("当前剩余 "+sizeText(volume.free)+" → 预计剩余 "+sizeText(after)).font(.caption).monospacedDigit()
             }
@@ -106,7 +106,7 @@ struct HotProposalView:View {
                 }
             }.frame(height:5)
             HStack {
-                if delta != 0 { Text((isMac ? "迁出 " : proposal.movedYears(moves)+"从 Mac 迁入 ")+sizeText(abs(delta))).foregroundStyle(Color.warn) }
+                if delta != 0 { Text((isMac ? "迁出 " : proposal.movedYears(moves)+"从本机迁入 ")+sizeText(abs(delta))).foregroundStyle(Color.warn) }
                 let restored = added.filter { !$0.restores.isEmpty }.count
                 if restored > 0 { Text("恢复 \(restored) 项").foregroundStyle(Color.accentInk) }
                 if imported > 0 { Text("本次写入 "+sizeText(imported)).foregroundStyle(Color.accentInk) }
@@ -120,8 +120,8 @@ struct HotProposalView:View {
     private var files:some View {
         LazyVStack(alignment:.leading,spacing:9) {
             ForEach(session.targets,id:\.id) { target in
-                fileRows(allocation.moves[target.id] ?? [],title:"从 Mac 迁移到 "+target.source.name,move:true)
-                fileRows(allocation.incoming[target.id] ?? [],title:"导入到 "+target.source.name,move:false)
+                fileRows(allocation.moves[target.id] ?? [],title:"从本机迁移到 "+target.source.displayName,move:true)
+                fileRows(allocation.incoming[target.id] ?? [],title:"导入到 "+target.source.displayName,move:false)
             }
             fileRows(allocation.unplaced,title:"未分配",move:false)
         }
@@ -157,7 +157,7 @@ struct HotOptimizationView:View {
                 HotProposalView(proposal:proposal,balance:true) { run(proposal) }
             } else {
                 VStack(alignment:.leading,spacing:16) {
-                    Text("优化存储空间").font(.title2.bold())
+                    Text("将本机原件移至移动硬盘").font(.title2.bold())
                     if task != nil {
                         HStack { ProgressView().controlSize(.small); Text(progress).lineLimit(2) }
                         Button("停止") { task?.cancel() }.buttonStyle(ActionStyle())
@@ -173,7 +173,7 @@ struct HotOptimizationView:View {
     private func run(_ plan:HotProposal?) {
         let cat = m.cat,cache = m.store.cache
         m.importWorking = true
-        progress = "正在核对热存储…"
+        progress = "正在检查本机和移动硬盘上的原件…"
         task = Task {
             defer { task = nil; m.importWorking = false }
             let update:@Sendable (String)->Void = { message in

@@ -21,12 +21,19 @@ enum SectionID: String, CaseIterable {
         }
     }
 }
+struct AppleTrashRow:Identifiable {
+    let sourceID:String
+    let library:String
+    let item:AppleTrashItem
+    var id:String { sourceID + ":" + item.uuid }
+}
+
 enum Panel:Equatable {
     case folder
     case preview([String]?)
 }
 enum SettingsPage:String,CaseIterable {
-    case storage = "热存储", previews = "离线预览", maintenance = "图库维护与恢复"
+    case storage = "原件存储", previews = "离线预览", maintenance = "图库维护与恢复"
 }
 @MainActor
 final class Model: ObservableObject {
@@ -35,6 +42,8 @@ final class Model: ObservableObject {
     @Published var cat = Catalog(demo:true)
     @Published var all = [Asset]()
     @Published var section = SectionID.all
+    private(set) var appleTrash = [AppleTrashRow]()
+    var trashCount:Int { all.filter { $0.deleted != nil }.count + appleTrash.count }
     @Published var sourceID: String?
     @Published var selected: String?
     @Published var kind = Kind.all
@@ -43,6 +52,12 @@ final class Model: ObservableObject {
     @Published var search = ""
     @Published var hideFavorites = false
     @Published var photoIndex = PhotoIndex()
+    @Published var insights = InsightIndex()
+    let insightProgress = AnalysisProgress()
+    @Published var smartScope:SmartScope?
+    @Published var smartPage = SmartPage.discover
+    var insightJob:Task<Void,Never>?
+    var insightToken = UUID()
     @Published var analysisPaused = false
     @Published var analysisRetry = 0
     let analysisProgress = AnalysisProgress()
@@ -50,7 +65,17 @@ final class Model: ObservableObject {
     private(set) var analysisRevision = 0
     @Published var grid = true
     @Published var previewRevision = 0
-    @Published var importing = false
+    var appleMigrationID:String?
+    @Published var importing = false {
+        didSet { if !importing { appleMigrationID = nil } }
+    }
+
+    func migrateApplePhotos(_ source:Source) {
+        guard !demo, !busy, !importWorking, !importing, source.isApplePhotos,
+              source.mountedPhotos(disks) != nil else { return }
+        appleMigrationID = source.id
+        importing = true
+    }
     @Published var appleRequest:AppleRequest?
     struct ImportNotice:Identifiable {
         let id = UUID()
@@ -88,7 +113,11 @@ final class Model: ObservableObject {
     @Published var progress = ""
     @Published var disks = [MountedDisk]()
     @Published var proposed: Source?
-    private let defaults:UserDefaults
+    let defaults:UserDefaults
+    @Published var auditReport:OriginalAudit?
+    @Published var auditRunning = false
+    var auditToken = UUID()
+    var auditJob:Task<Void,Never>?
     @Published private(set) var mirror:String?
     @Published private(set) var backingUp = false
     @Published private(set) var backupFailed = false
@@ -105,7 +134,7 @@ final class Model: ObservableObject {
     var demo: Bool { cat.demo }
     var source: Source? { cat.sources.first { $0.id == sourceID } }
     var busy: Bool { !progress.isEmpty || writingMetadata || purging }
-    var heading: String { activeProject?.name ?? groupFilter.flatMap { cat.group($0.id)?.name } ?? section.rawValue }
+    var heading: String { smartScope?.title ?? activeProject?.name ?? groupFilter.flatMap { cat.group($0.id)?.name } ?? section.rawValue }
     var noticeTask: Task<Void,Never>?
     init(_ store:Storage, sample:Bool, defaults:UserDefaults = .standard) throws {
         self.store = store
@@ -121,7 +150,7 @@ final class Model: ObservableObject {
         value = saved ?? (demo ? .example(year:current) : Catalog(demo:false))
         value.activeIndex = 0
         let expanded = demo && value.addDemoScenes(year:current)
-        if saved == nil || expanded { try store.save(value) }
+        if saved == nil || expanded || value.migratedDeletions { try store.save(value) }
         if !demo {
             // A saved connection flag is not evidence that a volume is still available.
             // The index is valid offline. Do not stat a source when opening the library.
@@ -141,6 +170,27 @@ final class Model: ObservableObject {
         if sourceID != nil && source == nil { sourceID = nil }
         if projectID != nil && activeProject == nil { projectID = nil }
         all = cat.isMainLibrary ? cat.assets() : []
+        if switched {
+            clearInsights()
+            auditToken = UUID()
+            auditJob?.cancel()
+            auditJob = nil
+            auditRunning = false
+            auditReport = nil
+            smartScope = nil
+            smartPage = .discover
+        } else if insights.finished {
+            insights.restrict(Set(all.filter { $0.deleted == nil }.map(\.id)))
+        }
+        appleTrash = []
+        if cat.appleSources.contains(where:{ $0.appleTrash != nil }) {
+            let present = Set(all.map(\.id)).union(cat.current.suppressedIDs)
+            for source in cat.appleSources {
+                for item in source.appleTrash ?? [] where !present.contains(item.hash) {
+                    appleTrash.append(.init(sourceID:source.id,library:source.name,item:item))
+                }
+            }
+        }
         // A search with no results must not finish the underlying review.
         if section == .issues, !managing, !organizing, !importing,
            !all.contains(where:{ matches($0,.issues) }) {
@@ -167,21 +217,43 @@ final class Model: ObservableObject {
         }
     }
     func commit(_ value: Catalog,bump:Bool = true) throws {
+        try value.validateBackupChanges(from:cat)
         var value = value
-        if value.current.purgeHistory != nil && value.current.id == cat.current.id {
-            let previous = Dictionary(uniqueKeysWithValues:cat.sources.map { ($0.id,$0) })
-            let changed = value.sources.filter { source in
-                guard !source.isManagedOriginals else { return false }
-                guard let old = previous[source.id] else { return true }
-                return source.scanned != old.scanned || source.inventory?.date != old.inventory?.date ||
-                    source.annualChecks?.mapValues(\.observed) != old.annualChecks?.mapValues(\.observed)
+        var stale = Set<String>()
+        if value.workspaceID == cat.workspaceID && value.current.id == cat.current.id {
+            if let pending = cat.current.pendingCleanup {
+                stale.formUnion(pending.keys.filter { value.current.pendingCleanup?[$0] == nil })
             }
-            if !changed.isEmpty { value.libraries[value.activeIndex].refreshPurgeLocations(changed) }
+            if value.current.pendingCleanup != nil || !cat.appleSources.isEmpty {
+                let previous = Dictionary(uniqueKeysWithValues:cat.sources.map { ($0.id,$0) })
+                var changed = [Source]()
+                for source in value.sources where !source.isManagedOriginals {
+                    guard let old = previous[source.id] else { continue }
+                    if source.isApplePhotos {
+                        guard old.appleLibraryID == source.appleLibraryID, source.scanned != old.scanned else { continue }
+                        let current = Set(source.copies.flatMap { $0.files.map(\.hash) })
+                        for copy in old.copies {
+                            for file in copy.files where !current.contains(file.hash) { stale.insert(file.hash) }
+                        }
+                    } else if source.scanned != old.scanned || source.inventory?.date != old.inventory?.date ||
+                                source.annualChecks?.mapValues(\.observed) != old.annualChecks?.mapValues(\.observed) {
+                        changed.append(source)
+                    }
+                }
+                if !changed.isEmpty { value.libraries[value.activeIndex].refreshPurgeLocations(changed) }
+            }
         }
         if bump { value.libraries[value.activeIndex].revision += 1 }
         if value.photoLibrary { value.rememberPhone() }
         try store.save(value)
         apply(value)
+        if !demo && !stale.isEmpty {
+            let removed = stale.subtracting(all.map(\.id))
+            if !value.cleanUnusedPreviews(stale,in:store.cache) { note("部分本机预览未能清理") }
+            if !removed.isEmpty {
+                Task { _ = await PhotoAnalyzer.shared.remove(removed,from:value,root:store.root) }
+            }
+        }
     }
     // External destinations are only accessed on explicit request.
     func chooseBackupDestination() {
@@ -326,7 +398,7 @@ final class Model: ObservableObject {
         if asset.deleted != nil { return false }
         switch page {
         case .all: return true
-        case .smart: return asset.kind != .video
+        case .smart: return smartPage == .cleanup || asset.kind != .video
         case .screenshots: return asset.kind == .photo && category(asset) == .screenshot
         case .stickers: return asset.kind == .photo && category(asset) == .sticker
         case .favorites: return asset.favorite
@@ -338,7 +410,8 @@ final class Model: ObservableObject {
     var visible: [Asset] {
         let now = current
         let terms = search.split(whereSeparator:\.isWhitespace).map(String.init)
-        return all.filter { item in
+        let results = all.filter { item in
+            if let scope = smartScope, !scope.ids.contains(item.id) { return false }
             if section.isImageReview && hideFavorites && item.favorite { return false }
             if let projectID, item.project?.id != projectID { return false }
             if let filter = groupFilter {
@@ -351,6 +424,7 @@ final class Model: ObservableObject {
                 if ["截图","截屏","#截图","#截屏"].contains(term) { return item.kind == .photo && category(item) == .screenshot }
                 if ["表情包","#表情包"].contains(term) { return item.kind == .photo && category(item) == .sticker }
                 if term.hasPrefix("#") { return photoIndex.photos[item.id]?.tags.contains(String(term.dropFirst())) == true }
+                if let info = insights.entries[item.id], info.searchText.localizedCaseInsensitiveContains(term) { return true }
                 return item.files.contains { $0.file.localizedCaseInsensitiveContains(term) } || item.locations.contains { loc in
                     loc.copy.files.contains { $0.file.localizedCaseInsensitiveContains(term) } ||
                     loc.copy.applePhoto?.albums.contains { $0.localizedCaseInsensitiveContains(term) } == true
@@ -358,12 +432,21 @@ final class Model: ObservableObject {
                     || item.day.contains(term) || photoIndex.photos[item.id]?.tags.contains(where:{ $0.contains(term) }) == true
             }
         }
+        // Preview navigation and shift-click follow the order on screen.
+        if section == .trash {
+            return results.sorted { ($0.deleted ?? .distantPast) > ($1.deleted ?? .distantPast) }
+        }
+        if smartScope?.bySize == true {
+            return results.sorted { $0.bytes > $1.bytes }
+        }
+        return results
     }
     var chosen: Asset? {
         let items = visible
         return items.first { $0.id == selected } ?? items.first
     }
     func go(_ page: SectionID, source:String? = nil) {
+        smartScope = nil
         if previewing { panel = nil }
         importing = false
         managing = false
@@ -398,16 +481,22 @@ final class Model: ObservableObject {
     func mark(_ item:Asset) {
         mark([item.id],restoring:item.deleted != nil)
     }
-    func mark(_ ids:Set<String>,restoring:Bool) {
+    func mark(_ ids:Set<String>,restoring:Bool,cleanupDetail:String? = nil) {
         guard !busy, !importWorking, !ids.isEmpty else { return }
         let targets = visible.filter { ids.contains($0.id) && ($0.deleted != nil) == restoring }
         guard targets.count == ids.count else { return }
+        if !restoring && targets.contains(where:\.appleControlled) {
+            note("所选素材包含外部图库原件，请在 Apple「照片」中删除")
+            return
+        }
         if !restoring {
             let library = cat.current.id
             let revision = cat.current.revision
             let subject = targets.count == 1 ? "「\(targets[0].stem)」" : "\(targets.count) 项素材"
+            let risks = targets.filter { $0.favorite || $0.project != nil || $0.onlyKnownCopy }.count
+            let warning = risks == 0 ? "" : "其中 \(risks) 项已收藏、属于项目或没有第二份已核实的完整副本。\n\n"
             guard confirm("将\(subject)移入回收站？",
-                "将在整个图库中隐藏这些素材，重新扫描相同内容也会保留删除标记。所有位置的原件均保留，可在回收站恢复。",
+                (cleanupDetail ?? warning)+"将在整个图库中隐藏这些素材，重新扫描相同内容也会保留删除标记。所有位置的原件均保留，可在回收站恢复。",
                 "移入回收站") else { return }
             // runModal processes events. Never apply a confirmation to a different catalog.
             guard cat.current.id == library, cat.current.revision == revision else { return }
@@ -420,7 +509,7 @@ final class Model: ObservableObject {
     }
     private func applyTrashChange(_ ids:Set<String>,restoring:Bool) {
         guard !busy, !importWorking, !ids.isEmpty,
-              ids.isSubset(of:visible.lazy.filter { ($0.deleted != nil) == restoring }.map(\.id)) else { return }
+              ids.isSubset(of:visible.lazy.filter { ($0.deleted != nil) == restoring && (restoring || !$0.appleControlled) }.map(\.id)) else { return }
         var value = cat
         let date:Date? = restoring ? nil : Date()
         for id in ids { value.deleted[id] = date }
@@ -525,7 +614,8 @@ final class Model: ObservableObject {
             if managing, cat.photoLibrary, new.remote, let group = cat.group(new.groupID) {
                 let counts = GroupCoverage(group,assets:all,year:current)
                 let method = new.inventory == nil ? "已校验" : "已更新清单，未读取原件"
-                note(group.name+" · "+method+" · "+counts.recheckSummary)
+                let shared = cat.sources.contains { $0.groupID == group.id && $0.id != new.id }
+                note(new.name+" · "+method+(shared ? " · 合计 " : " · ")+counts.recheckSummary)
             } else if let list = new.inventory { note("清单包含 \(list.files.count) 个文件，未读取原片内容") }
             else { note("已更新 \(new.catalogView.copies.count) 项") }
         }

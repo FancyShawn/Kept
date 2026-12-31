@@ -61,9 +61,9 @@ struct Sidebar: View {
     private static let mark = Bundle.main.url(forResource:"KeptMark",withExtension:"png").flatMap { NSImage(contentsOf:$0) }
     func route(_ x:SectionID) -> some View {
         let selected = !m.organizing && !m.managing && m.section == x && m.groupFilter == nil
-            && m.projectID == nil && (x != .all || m.year == 0)
+            && m.projectID == nil && m.smartScope == nil && (x != .all || m.year == 0)
         return SidebarRow(icon:x.icon,title:x.rawValue,selected:selected,
-                   extra:String(m.all.filter { m.matches($0,x) }.count)) { m.go(x) }
+                   extra:String(x == .trash ? m.trashCount : m.all.filter { m.matches($0,x) }.count)) { m.go(x) }
     }
     var body:some View {
         VStack(alignment:.leading,spacing:0) {
@@ -106,8 +106,7 @@ struct Sidebar: View {
                         route(.all)
                         route(.favorites)
                         SidebarRow(icon:SectionID.smart.icon,title:SectionID.smart.rawValue,
-                                   selected:!m.managing && !m.organizing && (m.section == .smart || m.section == .issues || m.section.isImageReview),
-                                   extra:m.photoIndex.groups.isEmpty ? "" : "\(m.photoIndex.groups.count) 组") { m.go(.smart) }
+                                   selected:!m.managing && !m.organizing && (m.section == .smart || m.section == .issues || m.section.isImageReview || m.smartScope != nil)) { m.go(.smart) }
                         route(.trash)
                         ProjectNavigation(m:m).id(m.cat.current.id)
                     }
@@ -199,9 +198,9 @@ struct Tile:View {
                                 .background(.black.opacity(0.46),in:RoundedRectangle(cornerRadius:5))
                         }
                         Spacer()
-                        if selecting && item.favorite {
+                        if (selecting || m.section == .trash) && item.favorite {
                             Image(systemName:"heart.fill").foregroundStyle(Color.red).shadow(radius:3)
-                        } else if !selecting && (item.favorite || hover) {
+                        } else if m.section != .trash && !selecting && (item.favorite || hover) {
                             Button { m.toggleStar(item) } label:{
                                 Image(systemName:item.favorite ? "heart.fill" : "heart")
                                     .foregroundStyle(item.favorite ? Color(red:1,green:0.42,blue:0.45) : .white)
@@ -210,7 +209,7 @@ struct Tile:View {
                         }
                     }
                     Spacer()
-                    if !layout.small { HStack { Spacer(); Dots(item:item) } }
+                    if !layout.small && m.section != .trash { HStack { Spacer(); Dots(item:item) } }
                 }.foregroundStyle(.white).padding(layout.compact ? 5 : 9)
             }.clipShape(RoundedRectangle(cornerRadius:10))
                 .overlay { RoundedRectangle(cornerRadius:10).strokeBorder(selected ? Color.accentInk : (hover ? Color.ink.opacity(0.55) : Color.edge),lineWidth:selected ? 2.5 : 1) }
@@ -219,13 +218,38 @@ struct Tile:View {
                     Text(item.stem).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(selected ? Color.accentInk : Color.ink)
                     Spacer(minLength:4)
-                    if !layout.small { Text(sizeText(item.bytes)).font(.system(size:11)).foregroundStyle(Color.muted) }
+                    if !layout.small && m.section != .trash { Text(sizeText(item.bytes)).font(.system(size:11)).foregroundStyle(Color.muted) }
                 }.padding(.horizontal,2)
             }
         }.onHover { hover = $0 }
     }
 }
+private struct GalleryDay:Identifiable {
+    let id:String
+    let title:String
+    let items:[Asset]
+
+    static func groups(_ shown:[Asset],trash:Bool) -> [Self] {
+        if trash {
+            let calendar = Calendar.current
+            let groups = Dictionary(grouping:shown) { calendar.startOfDay(for:$0.deleted ?? .distantPast) }
+            return groups.keys.sorted(by:>).map { day in
+                let date = calendar.isDateInToday(day) ? "今天" : (calendar.isDateInYesterday(day) ? "昨天" :
+                    day.formatted(.dateTime.year().month().day().locale(Locale(identifier:"zh_CN"))))
+                return Self(id:String(day.timeIntervalSinceReferenceDate),title:date+"移入",items:groups[day] ?? [])
+            }
+        }
+        let groups = Dictionary(grouping:shown,by:\.day)
+        let days = groups.keys.sorted { lhs,rhs in
+            if (Int(lhs.prefix(4)) == nil) != (Int(rhs.prefix(4)) == nil) { return Int(lhs.prefix(4)) != nil }
+            return lhs > rhs
+        }
+        return days.map { Self(id:$0,title:chineseDate($0),items:groups[$0] ?? []) }
+    }
+}
+
 private struct GalleryScope:Hashable {
+    let collection:UUID?
     let hideFavorites:Bool
     let workspace:UUID
     let library:UUID
@@ -239,6 +263,7 @@ private struct GalleryScope:Hashable {
     let query:String
 
     @MainActor init(_ m:Model) {
+        collection = m.smartScope?.id
         hideFavorites = m.hideFavorites
         workspace = m.cat.workspaceID
         library = m.cat.current.id
@@ -257,7 +282,7 @@ struct Gallery:View {
     @ObservedObject var m:Model
     @FocusState var focused:Bool
     @State private var creatingFor:ProjectSelection?
-    @State private var showingPurgeHistory = false
+    @State private var pendingTab = false
     @State private var batch = Set<String>()
     @State private var selectionMode = false
     @State private var rangeAnchor:String?
@@ -266,6 +291,7 @@ struct Gallery:View {
     @State private var galleryWidth:CGFloat = 720
     @State private var viewport = GalleryViewport()
     @State private var zoomAnchor:String?
+    @State private var previewAnchor:String?
     @State private var pinchStart:Int?
     private var layout:GalleryDensity { GalleryDensity(width:galleryWidth,preferred:columns) }
     private func zoom(_ count:Int) {
@@ -276,20 +302,27 @@ struct Gallery:View {
         columns = next
     }
     private var title:String {
-        if m.section == .all && m.groupFilter == nil && m.projectID == nil && m.year != 0 {
+        if m.section == .all && m.groupFilter == nil && m.projectID == nil && m.smartScope == nil && m.year != 0 {
             return captureYearTitle(m.year)
         }
         return m.heading
     }
     var body:some View {
         let scope = GalleryScope(m)
-        let shown = m.visible
-        let active = shown.first(where:{ $0.id == m.selected }) ?? shown.first
+        let pending = pendingTab && m.section == .trash
+        let shown = pending ? [] : m.visible
+        let active = shown.first(where:{ $0.id == m.selected }) ?? (m.section == .trash ? nil : shown.first)
         let items = batch.isEmpty ? [] : shown.filter { batch.contains($0.id) }
         let selection = ProjectSelection(items)
         HStack(spacing:0) {
-            content(shown,active:active?.id,selection:selection)
-            if let active {
+            if pending {
+                PendingCleanupView(m:m,pending:$pendingTab)
+            } else if m.section == .trash {
+                trash(shown,active:active,selection:selection,items:items)
+            } else {
+                content(shown,active:active?.id,selection:selection)
+            }
+            if let active, m.section != .trash {
                 Divider()
                 if selecting {
                     GallerySelectionInspector(m:m,items:items,selection:selection,
@@ -312,9 +345,14 @@ struct Gallery:View {
         .sheet(item:$m.trashPlan) { plan in
             TrashReview(m:m,plan:plan)
         }
-        .sheet(isPresented:$showingPurgeHistory) {
-            PurgeHistoryView(m:m)
+        .onChange(of:pendingTab) { _,_ in
+            focused = false
+            finishSelection()
+            if m.section == .trash { m.selected = nil }
         }
+        .onChange(of:m.section) { _,_ in pendingTab = false }
+        .onChange(of:m.cat.current.id) { _,_ in pendingTab = false }
+        .onChange(of:m.previewRevision) { _,_ in pictures.removeAllObjects() }
         .onChange(of:m.purging) { _,active in
             if active { pictures.removeAllObjects() }
         }
@@ -331,6 +369,80 @@ struct Gallery:View {
         }
     }
 
+    private func trash(_ shown:[Asset],active:Asset?,selection:ProjectSelection,items:[Asset]) -> some View {
+        let recent = m.appleTrash.filter { row in
+            m.kind == .all && m.year == 0 && (m.sourceID == nil || row.sourceID == m.sourceID) &&
+            (m.search.isEmpty || row.item.name.localizedCaseInsensitiveContains(m.search) ||
+                row.library.localizedCaseInsensitiveContains(m.search))
+        }
+        let chosen = selecting ? items : active.map { [$0] } ?? []
+        let filtered = m.year != 0 || m.sourceID != nil || m.kind != .all
+        return VStack(alignment:.leading,spacing:0) {
+            TrashHeader(m:m,pending:$pendingTab,query:$m.search,focus:$focused) {
+                if m.trashCount > 0 {
+                    TrashFilters(m:m,filtered:filtered)
+                    if !shown.isEmpty {
+                        Button(selecting ? "完成" : "选择") {
+                            if selecting { clearTrashSelection() } else { replaceSelection(Set(chosen.map(\.id))) }
+                        }.buttonStyle(ActionStyle()).disabled(m.busy || m.importWorking)
+                        if !selecting && chosen.isEmpty {
+                            let all = shown.count == m.trashCount - m.appleTrash.count
+                            Button(all ? "清空回收站…" : "删除筛选结果…") {
+                                m.reviewTrash(Set(shown.map(\.id)))
+                            }.buttonStyle(ActionStyle(danger:true)).disabled(m.busy || m.importWorking)
+                        }
+                    }
+                }
+            }
+            if filtered {
+                HStack(spacing:10) {
+                    if m.kind != .all { Text(m.kind.rawValue) }
+                    if let source = m.source { Text(source.displayName).lineLimit(1) }
+                    if m.year != 0 { Text(captureYearTitle(m.year)) }
+                    Button("清除筛选") { m.kind = .all; m.sourceID = nil; m.year = 0 }
+                        .foregroundStyle(Color.accentInk)
+                }.font(.callout).foregroundStyle(Color.muted).padding(.top,14)
+            }
+            if !recent.isEmpty {
+                AppleTrashList(rows:recent,fillsSpace:shown.isEmpty)
+            }
+            if !shown.isEmpty {
+                browser(shown,active:active?.id,selection:selection)
+            } else if recent.isEmpty {
+                TrashEmptyState(icon:"trash",title:"回收站是空的",searching:filtered || !m.search.isEmpty,
+                                detail:"移入回收站的素材可以在这里恢复。") { m.go(.trash) }
+            }
+            if !shown.isEmpty || m.busy {
+                Divider()
+                if m.busy {
+                    HStack(spacing:10) {
+                        ProgressView().controlSize(.small)
+                        Text(m.progress)
+                        Spacer()
+                        if m.job != nil { Button("取消") { m.job?.cancel() }.foregroundStyle(Color.accentInk) }
+                    }.frame(height:56)
+                } else if selecting || !chosen.isEmpty {
+                    TrashSelectionBar(m:m,items:chosen,total:shown.count,selecting:selecting,
+                                      selectAll:{ replaceSelection(Set(shown.map(\.id))) },
+                                      invert:{ replaceSelection(Set(shown.map(\.id)).subtracting(batch)) },
+                                      dismiss:clearTrashSelection,preview:preview)
+                } else {
+                    HStack(spacing:10) {
+                        let bytes = sizeText(shown.reduce(0){ $0+$1.bytes })
+                        Text(filtered || !m.search.isEmpty || !recent.isEmpty ? "在册 \(shown.count) 项  ·  "+bytes : "共 "+bytes)
+                        Spacer()
+                        if m.grid { GalleryZoomBar(layout:layout,set:zoom) { zoom(max(1,layout.columns+$0)) } }
+                    }.font(.callout).foregroundStyle(Color.muted).frame(height:44)
+                }
+            }
+        }.padding(.horizontal,28).background(Color.plane)
+    }
+
+    private func clearTrashSelection() {
+        finishSelection()
+        m.selected = nil
+    }
+
     private func content(_ shown:[Asset],active:String?,selection:ProjectSelection) -> some View {
         VStack(alignment:.leading,spacing:0) {
             HStack(spacing:10) {
@@ -339,8 +451,8 @@ struct Gallery:View {
                 Spacer(minLength:0)
                 HStack(spacing:7) {
                     Image(systemName:"magnifyingglass")
-                    TextField("文件名、日期、标签",text:$m.search).textFieldStyle(.plain).focused($focused)
-                        .help("空格组合条件，如 2025 海滩。输入 #海滩 只匹配标签。")
+                    TextField(m.insights.finished ? "文字、设备、标签" : "文件名、日期、标签",text:$m.search).textFieldStyle(.plain).focused($focused)
+                        .help("空格组合条件，如 2025 海滩。输入 #海滩 只匹配标签。在智能整理中分析原片后可搜图片文字和相机型号。")
                     if m.search.isEmpty {
                         Text("⌘F").font(.system(size:11))
                     } else { Button { m.search = "" } label:{ Image(systemName:"xmark.circle.fill") } }
@@ -356,6 +468,19 @@ struct Gallery:View {
                 }
                 ImportButton(m:m)
             }.padding(.top,34).padding(.bottom,20)
+            if let scope = m.smartScope {
+                HStack(spacing:10) {
+                    Button {
+                        m.go(.smart)
+                        if scope.storage { m.managing = true }
+                    } label:{ Label(scope.storage ? "存储管理" : "智能整理",systemImage:"chevron.left") }
+                        .foregroundStyle(Color.accentInk).fixedSize()
+                    Text(scope.reason).font(.callout).foregroundStyle(Color.muted).lineLimit(2).help(scope.reason)
+                    Spacer()
+                    Button("新建项目…") { creatingFor = ProjectSelection(shown) }
+                        .buttonStyle(ActionStyle()).fixedSize().disabled(shown.isEmpty || m.busy || m.importWorking)
+                }.padding(.bottom,12)
+            }
             if let project = m.activeProject {
                 ProjectHeader(m:m,project:project).padding(.bottom,14)
             }
@@ -423,31 +548,8 @@ struct Gallery:View {
                         Text(reviewHint(asset)).foregroundStyle(Color.muted).lineLimit(2)
                     }
                 }.font(.callout).padding(.top,10)
-            } else if m.section == .trash {
-                HStack {
-                    Text(m.demo ? "演示库仅模拟删除" : "移入后可恢复，彻底删除后仅留记录")
-                        .foregroundStyle(Color.muted)
-                    Spacer()
-                    let pending = (m.cat.current.purgeHistory ?? [:]).values.filter(\.pending).count
-                    Button {
-                        showingPurgeHistory = true
-                    } label:{
-                        Label(pending > 0 ? "删除记录 · \(pending) 项待核对" : "删除记录",systemImage:"clock.arrow.circlepath")
-                    }.foregroundStyle(Color.accentInk).disabled(m.busy || m.importWorking)
-                    if !shown.isEmpty && !selecting {
-                        Button(shown.count == m.all.filter({ $0.deleted != nil }).count ? "清空回收站…" : "彻底删除当前结果…") {
-                            m.reviewTrash(Set(shown.map(\.id)))
-                        }.foregroundStyle(Color.dangerInk).disabled(m.busy || m.importWorking)
-                    }
-                }.font(.callout).padding(.top,10)
             }
-            if shown.isEmpty, m.section == .trash, !m.all.contains(where:{ $0.deleted != nil }) {
-                VStack(spacing:14) {
-                    Image(systemName:"trash").font(.system(size:38))
-                    Text("回收站是空的")
-                    Button("查看全部素材") { m.go(.all) }.buttonStyle(ActionStyle()).disabled(m.busy)
-                }.frame(maxWidth:.infinity,maxHeight:.infinity).foregroundStyle(Color.muted)
-            } else if shown.isEmpty, let project = m.activeProject {
+            if shown.isEmpty, let project = m.activeProject {
                 EmptyProjectView(m:m,project:project)
             } else if shown.isEmpty {
                 VStack(spacing:14) {
@@ -513,26 +615,25 @@ struct Gallery:View {
     }
 
     private func browser(_ shown:[Asset],active:String?,selection:ProjectSelection) -> some View {
-        let grouped = Dictionary(grouping:shown,by:\.day)
-        let days = grouped.keys.sorted { lhs,rhs in
-            if (Int(lhs.prefix(4)) == nil) != (Int(rhs.prefix(4)) == nil) { return Int(lhs.prefix(4)) != nil }
-            return lhs > rhs
-        }
+        let days = m.smartScope?.bySize == true ? [GalleryDay(id:"size",title:"按体积从大到小",items:shown)] :
+            GalleryDay.groups(shown,trash:m.section == .trash)
         let compact = m.grid && layout.compact
         let tracks = Array(repeating:GridItem(.flexible(),spacing:layout.gap),count:m.grid ? layout.columns : 1)
         return GeometryReader { size in
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment:.leading,spacing:0) {
-                        ForEach(days,id:\.self) { day in
-                            let list = grouped[day] ?? []
+                        ForEach(days) { day in
+                            let list = day.items
                             HStack(spacing:9) {
-                                Text(chineseDate(day)).font(.system(size:compact ? 13 : 16,weight:.semibold))
-                                if let place = list.first?.place, !place.isEmpty {
+                                Text(day.title).font(.system(size:compact ? 13 : 16,weight:.semibold))
+                                if m.section != .trash, let place = list.first?.place, !place.isEmpty {
                                     Text("·  "+place).font(.system(size:13)).foregroundStyle(Color.muted)
                                 }
                                 Spacer()
-                                Text("\(list.count) 项").font(.caption).foregroundStyle(Color.muted)
+                                if m.section != .trash || days.count > 1 {
+                                    Text("\(list.count) 项").font(.caption).foregroundStyle(Color.muted)
+                                }
                                 if selecting {
                                     let ids = Set(list.map(\.id))
                                     let complete = ids.isSubset(of:selection.ids)
@@ -573,10 +674,17 @@ struct Gallery:View {
                         if let zoomAnchor { reader.scrollTo(zoomAnchor,anchor:.top) }
                     }
                     .onChange(of:m.previewing) { _,showing in
-                        if showing { focused = false; viewport.surface?.stop(); return }
-                        guard let id = m.selected else { return }
-                        if let surface = viewport.surface, let frame = surface.cells[id],
-                           surface.visibleRect.contains(frame) { return }
+                        // The overlay can temporarily clear the lazy grid's cell frames.
+                        // Returning to the same visible photo should never recenter it.
+                        if showing {
+                            focused = false
+                            viewport.surface?.stop()
+                            previewAnchor = m.selected.flatMap { viewport.fullyVisible($0) ? $0 : nil }
+                            return
+                        }
+                        let original = previewAnchor
+                        previewAnchor = nil
+                        guard let id = m.selected, id != original, !viewport.fullyVisible(id) else { return }
                         reader.scrollTo(id,anchor:.center)
                     }
                     .simultaneousGesture(MagnifyGesture().onChanged { value in
@@ -640,9 +748,13 @@ struct Gallery:View {
                 ProjectActions(m:m,a:a) { creatingFor = ProjectSelection([a]) }
             }
             Divider()
-            Button(role:.destructive) { m.mark(ids,restoring:false) } label:{
-                Label(ids.count > 1 ? "将 \(ids.count) 项移入回收站…" : "移入回收站…",systemImage:"trash")
-            }.disabled(m.busy || m.importWorking)
+            if m.all.contains(where:{ ids.contains($0.id) && $0.appleControlled }) {
+                Text("外部图库原件请在 Apple「照片」中删除")
+            } else {
+                Button(role:.destructive) { m.mark(ids,restoring:false) } label:{
+                    Label(ids.count > 1 ? "将 \(ids.count) 项移入回收站…" : "移入回收站…",systemImage:"trash")
+                }.disabled(m.busy || m.importWorking)
+            }
         } else {
             Button(ids.count > 1 ? "恢复 \(ids.count) 项素材" : "恢复素材") { m.mark(ids,restoring:true) }
                 .disabled(m.busy || m.importWorking)
@@ -718,7 +830,7 @@ struct Gallery:View {
             Text(a.name).lineLimit(1)
             Spacer()
             Text(sizeText(a.bytes)).foregroundStyle(Color.muted)
-            Dots(item:a)
+            if m.section != .trash { Dots(item:a) }
         }.padding(7).background(selected ? Color.accentInk.opacity(0.1) : Color.surface,in:RoundedRectangle(cornerRadius:8))
     }
 }
@@ -735,7 +847,7 @@ struct LocationFilter:View {
             Picker("位置",selection:$m.sourceID) {
                 Text("全部位置").tag(nil as String?)
                 ForEach(m.cat.sources) { source in
-                    Label(source.name,systemImage:source.symbol).tag(Optional(source.id))
+                    Label(source.displayName,systemImage:source.symbol).tag(Optional(source.id))
                 }
             }.pickerStyle(.inline).labelsHidden()
         } label:{

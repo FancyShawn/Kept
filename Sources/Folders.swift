@@ -48,6 +48,19 @@ struct MountedDisk:Equatable {
 }
 
 extension Source {
+    // Compare only recorded identities. A disconnected drive must not be
+    // mounted or probed while editing a rule or calculating coverage.
+    func sharesBackupStorage(with other:Source) -> Bool {
+        if let deviceID, deviceID == other.deviceID { return true }
+        if let diskUUID, diskUUID.lowercased() == other.diskUUID?.lowercased() { return true }
+        if let account = inventory?.aliScope?.account, account == other.inventory?.aliScope?.account { return true }
+        guard !path.isEmpty, !other.path.isEmpty else { return false }
+        if DirectoryIdentity.overlaps(path,other.path) { return true }
+        if let root = MountedDisk.root(of:path), let second = MountedDisk.root(of:other.path) {
+            return root.lowercased() == second.lowercased()
+        }
+        return false
+    }
     mutating func captureDisk() {
         guard !remote, let root = MountedDisk.root(of:path) else { return }
         let mounts = PreviewMounts()
@@ -130,7 +143,7 @@ extension Model {
             throw CatalogError("目录正在使用或已变化，请稍后重试。")
         }
         guard !cat.sources[index].isManagedOriginals else {
-            throw CatalogError("在册管理的位置请在热存储设置中调整。")
+            throw CatalogError("在册管理的位置请在存储设置中调整。")
         }
         var next = cat
         let removed = next.sources.remove(at:index)
@@ -182,7 +195,7 @@ extension Model {
             throw CatalogError("目录正在使用或已变化。")
         }
         var source = cat.sources[i]
-        guard !source.isManagedOriginals else { throw CatalogError("请在热存储设置中核对这块硬盘。") }
+        guard !source.isManagedOriginals else { throw CatalogError("请在存储设置中核对这块硬盘。") }
         let mounts = PreviewMounts()
         let current = MountedDisk.list(mounts)
         let state = cat.diskMatch(source,in:current)
@@ -211,7 +224,7 @@ extension Model {
         source.connected = false
         next.sources[i] = source
         for changed in next.allSources where cat.allSources.first(where:{$0.id == changed.id})?.path != changed.path {
-            guard !changed.isManagedOriginals else { throw CatalogError("此操作会改变托管位置，请先在热存储设置中核对硬盘。") }
+            guard !changed.isManagedOriginals else { throw CatalogError("此操作会改变托管位置，请先在存储设置中核对硬盘。") }
             try validateDirectory(changed)
         }
         try DeviceMetadata.requireIdentity(for:path,catalog:next)

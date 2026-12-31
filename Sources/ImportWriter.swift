@@ -263,6 +263,19 @@ struct ImportSession {
         }
         return (fd,name)
     }
+    func inputReader(_ part:Component,copy:CopyInfo,root:Int32) throws -> FileHandle {
+        guard plan.input.isApplePhotos else { return try reader(part,root:root) }
+        let changed = CatalogError("Apple 照片原件已变化，请重新同步。")
+        guard let photo = copy.applePhoto, photo.local, let path = photo.relativePath(part,in:copy) else { throw changed }
+        var file = part
+        file.file = path
+        let handle = try reader(file,root:root)
+        var info = stat()
+        guard fstat(handle.fileDescriptor,&info) == 0, info.st_dev == input.device,
+              info.st_flags & UInt32(SF_DATALESS) == 0, LocalOriginal.stamp(info) == part.scanStamp else { throw changed }
+        return handle
+    }
+
     func reader(_ part: Component,root:Int32) throws -> FileHandle {
         let (dir,name) = try parent(part.file,root:root)
         defer { close(dir) }
@@ -327,7 +340,7 @@ struct ImportSession {
             guard fstatat(directory,name,&info,AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT else {
                 throw CatalogError("目标已有文件，未覆盖 · "+name)
             }
-            let inputFile = try reader(add.part,root:src)
+            let inputFile = try inputReader(add.part,copy:row.incoming,root:src)
             let sourceStamp = try MigrationStamp(inputFile.fileDescriptor)
             let temp = direct ? name : ".kept-"+UUID().uuidString
             let fd = openat(directory,temp,O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW,0o600)
@@ -352,7 +365,7 @@ struct ImportSession {
             let changed = CatalogError("复制期间原件发生变化。")
             guard try sourceStamp.verifiedRead(ending:MigrationStamp(inputFile.fileDescriptor),recheck:{
                 guard recheckMetadata else { throw changed }
-                let current = try reader(add.part,root:src)
+                let current = try inputReader(add.part,copy:row.incoming,root:src)
                 try verify(current,expected:add.part)
                 return try MigrationStamp(current.fileDescriptor)
             }) else { throw changed }
@@ -362,7 +375,7 @@ struct ImportSession {
         }
         // Recheck the resources linking a new component to an existing photo.
         for part in row.incoming.files where !row.writes.contains(where:{ $0.part == part }) {
-            try verify(reader(part,root:src),expected:part)
+            try verify(inputReader(part,copy:row.incoming,root:src),expected:part)
         }
         for part in row.anchor?.files ?? [] {
             try verify(reader(part,root:dst),expected:part)

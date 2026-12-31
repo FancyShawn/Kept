@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+struct StorageCapacity {
+    let total:Int64
+    let free:Int64
+    var label:String { "可用 "+sizeText(free)+" / "+sizeText(total) }
+    init?(_ root:URL) {
+        guard let v = try? root.resourceValues(forKeys:[.volumeAvailableCapacityKey,.volumeTotalCapacityKey]),
+              let total = v.volumeTotalCapacity, total > 0, let free = v.volumeAvailableCapacity else { return nil }
+        self.total = Int64(total)
+        self.free = Int64(free)
+    }
+}
+
 struct HotSettingsView:View {
     @ObservedObject var m:Model
     var onboarding = false
@@ -11,27 +23,22 @@ struct HotSettingsView:View {
     @State private var removed = Set<String>()
     @State private var adding = [MountedDisk]()
     @State private var available = [MountedDisk]()
-    @State private var macSpace:Space?
-    @State private var diskSpace = [String:Space]()
+    @State private var macSpace:StorageCapacity?
+    @State private var diskSpace = [String:StorageCapacity]()
     @State private var months = 6
     @State private var reserve:Int64 = 50_000_000_000
     @State private var years = 3
+    @State private var scope = Scope.recent
     @State private var error = ""
+    @State private var review:Review?
+
+    private enum Review:Identifiable {
+        case migration, retention
+        var id:Self { self }
+    }
 
     private static let mark = Bundle.main.url(forResource:"KeptMark",withExtension:"png")
         .flatMap { NSImage(contentsOf:$0) }
-
-    private struct Space {
-        let total:Int64
-        let free:Int64
-        var label:String { "可用 "+sizeText(free)+" / "+sizeText(total) }
-        init?(_ root:URL) {
-            guard let v = try? root.resourceValues(forKeys:[.volumeAvailableCapacityKey,.volumeTotalCapacityKey]),
-                  let total = v.volumeTotalCapacity, total > 0, let free = v.volumeAvailableCapacity else { return nil }
-            self.total = Int64(total)
-            self.free = Int64(free)
-        }
-    }
 
     // Keep the names of pending volumes visible if one is disconnected.
     // Never silently substitute a different drive mounted under the same name.
@@ -43,7 +50,8 @@ struct HotSettingsView:View {
     private var changed:Bool {
         guard let settings = m.cat.hotSettings else { return false }
         return !adding.isEmpty || !removed.isEmpty || months != settings.recentMonths ||
-            reserve != settings.reserveBytes || years != (m.cat.hotGroup?.years ?? 3)
+            reserve != settings.reserveBytes || scope != (m.cat.hotGroup?.scope ?? .recent) ||
+            (scope == .recent && years != (m.cat.hotGroup?.years ?? 3))
     }
 
     var body:some View {
@@ -61,7 +69,7 @@ struct HotSettingsView:View {
     private var settingsContent:some View {
         VStack(alignment:.leading,spacing:20) {
             HStack(spacing:12) {
-                Text("热存储").font(.system(size:24,weight:.bold))
+                Text(SettingsPage.storage.rawValue).font(.system(size:24,weight:.bold))
                 Spacer()
                 if changed {
                     Button("撤销更改") { load() }.foregroundStyle(Color.muted)
@@ -78,24 +86,65 @@ struct HotSettingsView:View {
                 Text("存放规则").font(.headline)
                 VStack(spacing:0) {
                     HStack {
-                        Text("Mac 优先存放")
+                        Text("优先留在本机")
                         Spacer()
                         monthPicker.frame(width:202)
                     }.frame(minHeight:52)
                     Divider()
                     HStack {
-                        Text("Mac 预留空间")
+                        Text("本机预留空间")
                         Spacer()
                         reservePicker.buttonStyle(.bordered).frame(width:156)
                     }.frame(minHeight:52)
                     Divider()
                     HStack {
-                        Text("热存储保留范围")
+                        Text("原件保留范围")
                         Spacer()
                         yearPicker.buttonStyle(.bordered).frame(width:156)
                     }.frame(minHeight:52)
                 }.padding(.horizontal,18).background(Color.shelf,in:RoundedRectangle(cornerRadius:12))
-                Text("保留范围用于核对副本，在册不会自动删除原件。").font(.callout).foregroundStyle(Color.muted)
+                Text("本机和移动硬盘合计保留一份原件。调整范围不会自动删除文件。")
+                    .font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+            }
+            if !registered.isEmpty || m.cat.hasBackupTarget { originalTools }
+        }
+        .sheet(item:$review,onDismiss:refreshVolumes) { action in
+            switch action {
+            case .migration: HotOptimizationView(m:m).interactiveDismissDisabled(m.importWorking)
+            case .retention: RetentionReview(m:m)
+            }
+        }
+    }
+
+    private var originalTools:some View {
+        VStack(alignment:.leading,spacing:10) {
+            Text("原件管理").font(.headline)
+            VStack(spacing:0) {
+                if !registered.isEmpty {
+                    let online = registered.contains { source in
+                        m.cat.diskMatch(source,in:m.disks) == .matched &&
+                            available.contains { $0.uuid == m.cat.diskID(source) }
+                    }
+                    HStack(spacing:16) {
+                        Text(online ? "本机空间低于预留值时，可将较早的原件移到移动硬盘。" : "接入已添加的移动硬盘后，可预览本机原件的迁移方案。")
+                        Spacer(minLength:0)
+                        Button("预览迁移") { review = .migration }
+                            .buttonStyle(ActionStyle()).disabled(!online).opacity(online ? 1 : 0.5)
+                    }.frame(minHeight:52)
+                }
+                if m.cat.hasBackupTarget {
+                    if !registered.isEmpty { Divider() }
+                    HStack(spacing:16) {
+                        Text("按拍摄年份查看保留原因和预计可释放的空间。")
+                        Spacer(minLength:0)
+                        Button("查看保留情况") { review = .retention }.buttonStyle(ActionStyle())
+                    }.frame(minHeight:52)
+                }
+            }.padding(.horizontal,18).background(Color.shelf,in:RoundedRectangle(cornerRadius:12))
+                .disabled(changed || m.busy || m.importWorking)
+                .opacity(changed || m.busy || m.importWorking ? 0.55 : 1)
+            if changed {
+                Text("请先保存或撤销更改，再管理原件。").font(.callout).foregroundStyle(Color.muted)
             }
         }
     }
@@ -141,9 +190,9 @@ struct HotSettingsView:View {
                 Text("在册").font(.system(size:22,weight:.semibold))
                 Text("Kept").font(.system(size:16,weight:.medium)).foregroundStyle(Color.muted)
                 Divider().frame(height:22).padding(.horizontal,4)
-                Text(onboarding ? "配置热存储" : "热存储设置").font(.system(size:21,weight:.semibold))
+                Text(onboarding ? "选择原件存放位置" : "存储设置").font(.system(size:21,weight:.semibold))
             }
-            Text("Mac 和移动硬盘一起存放原件。硬盘离线时，仍可在 Mac 浏览预览。")
+            Text("原件可以只存在本机，也可以分放在移动硬盘上。硬盘离线时仍可浏览预览。")
                 .font(.system(size:13)).foregroundStyle(Color.muted)
         }
     }
@@ -151,12 +200,12 @@ struct HotSettingsView:View {
     private var deviceList:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:14) {
-                Image(systemName:"desktopcomputer").font(.system(size:22,weight:.medium))
+                Image(systemName:MacModel.current.symbol).font(.system(size:22,weight:.medium))
                     .foregroundStyle(Color.accentInk).frame(width:42,height:42)
                     .background(Color.accentInk.opacity(0.1),in:RoundedRectangle(cornerRadius:10))
                 VStack(alignment:.leading,spacing:9) {
                     HStack(spacing:10) {
-                        Text("Mac 本机").font(.headline)
+                        Text(MacModel.current.rawValue).font(.headline)
                         Label("由在册管理",systemImage:"checkmark.circle.fill")
                             .foregroundStyle(Color.accentInk).font(.callout)
                         Spacer()
@@ -189,7 +238,7 @@ struct HotSettingsView:View {
                 ForEach(adding,id:\.uuid) { disk in volumeRow(disk,selected:true) }
                 ForEach(candidates,id:\.uuid) { disk in volumeRow(disk,selected:false) }
                 if registered.isEmpty && adding.isEmpty && candidates.isEmpty {
-                    Text("未检测到可添加的移动硬盘。可以先使用 Mac，接入硬盘后再添加。")
+                    Text("未检测到可添加的移动硬盘。可以先使用本机，接入硬盘后再添加。")
                         .foregroundStyle(Color.muted).font(.callout).padding(.bottom,14)
                 }
             }.padding(.horizontal,16).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
@@ -233,7 +282,7 @@ struct HotSettingsView:View {
         }
     }
 
-    private func driveRow(name:String,status:String,active:Bool,space:Space?,action:String,
+    private func driveRow(name:String,status:String,active:Bool,space:StorageCapacity?,action:String,
                           change:@escaping () -> Void) -> some View {
         VStack(spacing:0) {
             Divider()
@@ -250,22 +299,30 @@ struct HotSettingsView:View {
     }
 
     private var monthPicker:some View {
-        Picker("Mac 优先存放",selection:$months) {
+        Picker("优先留在本机",selection:$months) {
             Text("最近半年").tag(6)
             Text("最近一年").tag(12)
         }.labelsHidden().pickerStyle(.segmented)
     }
     private var reservePicker:some View {
-        Picker("Mac 预留空间",selection:$reserve) {
+        Picker("本机预留空间",selection:$reserve) {
             ForEach(reserveChoices,id:\.self) { n in
                 Text(n == 0 ? "不额外预留" : sizeText(n)).tag(n)
             }
         }.labelsHidden()
     }
     private var yearPicker:some View {
-        Picker("热存储保留范围",selection:$years) {
+        Picker("原件保留范围",selection:Binding<Int?>(
+            get:{ scope == .all ? nil : years },
+            set:{ value in
+                scope = value == nil ? .all : .recent
+                if let value { years = value }
+            }
+        )) {
+            Text("全部年份").tag(nil as Int?)
+            Divider()
             ForEach(Array(Set([1,2,3,5,10,years])).sorted(),id:\.self) { n in
-                Text("近 \(n) 个自然年").tag(n)
+                Text("近 \(n) 个自然年").tag(Optional(n))
             }
         }.labelsHidden()
     }
@@ -273,19 +330,19 @@ struct HotSettingsView:View {
         VStack(alignment:.leading,spacing:9) {
             HStack(spacing:18) {
                 VStack(alignment:.leading,spacing:7) {
-                    Text("Mac 优先存放")
+                    Text("优先留在本机")
                     monthPicker
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 VStack(alignment:.leading,spacing:7) {
-                    Text("Mac 预留空间")
+                    Text("本机预留空间")
                     reservePicker
                 }.frame(width:138,alignment:.leading)
                 VStack(alignment:.leading,spacing:7) {
-                    Text("热存储保留范围")
+                    Text("原件保留范围")
                     yearPicker
                 }.frame(width:146,alignment:.leading)
             }.padding(16).background(Color.surface,in:RoundedRectangle(cornerRadius:12))
-            Text("保留范围用于检查副本，不会自动删除原件。").font(.callout).foregroundStyle(Color.muted)
+            Text("保留范围适用于本机和移动硬盘。调整范围不会自动删除文件。").font(.callout).foregroundStyle(Color.muted)
         }
     }
 
@@ -311,6 +368,7 @@ struct HotSettingsView:View {
         removed.removeAll()
         adding.removeAll()
         error = ""
+        scope = m.cat.hotGroup?.scope ?? .recent
         years = m.cat.hotGroup?.years ?? 3
         if let settings = m.cat.hotSettings ?? m.cat.current.hotStorage {
             registered = settings.diskIDs.compactMap { id in
@@ -324,10 +382,10 @@ struct HotSettingsView:View {
     }
     private func refreshVolumes() {
         available = m.availableHotDisks
-        macSpace = Space(m.store.root)
-        var space = [String:Space]()
+        macSpace = StorageCapacity(m.store.root)
+        var space = [String:StorageCapacity]()
         for disk in available {
-            if let uuid = disk.uuid { space[uuid] = Space(URL(fileURLWithPath:disk.root,isDirectory:true)) }
+            if let uuid = disk.uuid { space[uuid] = StorageCapacity(URL(fileURLWithPath:disk.root,isDirectory:true)) }
         }
         diskSpace = space
     }
@@ -335,12 +393,12 @@ struct HotSettingsView:View {
         guard !disconnected else { return }
         do {
             try m.saveManagedStorage(keeping:registered.filter { !removed.contains($0.id) },adding:adding,
-                                     recentMonths:months,reserveBytes:reserve,years:years)
+                                     recentMonths:months,reserveBytes:reserve,years:years,scope:scope)
             if onEdit != nil { load() }
             else if onboarding { m.go(.all) }
             else { dismiss() }
             onSave?()
-            m.note("热存储已更新")
+            m.note("存储设置已更新")
         } catch { self.error = error.localizedDescription }
     }
 }

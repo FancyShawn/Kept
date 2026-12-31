@@ -87,6 +87,20 @@ extension Catalog {
         sources[i].batches?.append(batch)
         let finished = plan.rows.filter { report.finished.contains($0.id) }
         libraries[activeIndex].recordReimports(finished)
+        if plan.input.isApplePhotos {
+            let index = activeIndex
+            let unstarred = current.unstarredApplePhotos ?? []
+            if libraries[index].migratedPhotoDays == nil { libraries[index].migratedPhotoDays = [:] }
+            for row in finished {
+                let copy = row.incoming
+                if copy.applePhoto?.favorite == true && !unstarred.contains(copy.id) {
+                    libraries[index].favorites.insert(copy.id)
+                }
+                if Int(copy.day.prefix(4)) != nil {
+                    libraries[index].migratedPhotoDays?[copy.id] = copy.day
+                }
+            }
+        }
         rememberImport(from:plan.input,rows:plan.rows,completed:report.finished)
         return batch
     }

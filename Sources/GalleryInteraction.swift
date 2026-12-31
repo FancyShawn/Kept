@@ -65,6 +65,10 @@ struct GalleryBounds:PreferenceKey {
 // downs, leaving normal clicks, context menus and project drags to the cells.
 @MainActor final class GalleryViewport {
     weak var surface:MarqueeView?
+    func fullyVisible(_ id:String) -> Bool {
+        guard let surface, let frame = surface.cells[id] else { return false }
+        return surface.visibleRect.contains(frame)
+    }
     func anchor(_ selected:String?) -> String? {
         guard let surface, surface.visibleRect.minY > 1 else { return nil }
         let visible = surface.visibleRect

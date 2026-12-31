@@ -111,9 +111,9 @@ struct ProjectNavigation:View {
     }
     private func yearRow(_ year:Int,_ counts:SidebarCounts) -> some View {
         SidebarRow(icon:year == -1 ? "questionmark.circle" : "calendar",title:captureYearTitle(year),
-                   selected:browsing && m.projectID == nil && m.year == year,
+                   selected:browsing && m.smartScope == nil && m.projectID == nil && m.year == year,
                    extra:String(counts.years[year,default:0])) {
-            if !browsing || m.projectID != nil { m.go(.all) }
+            if !browsing || m.projectID != nil || m.smartScope != nil { m.go(.all) }
             m.panel = nil
             m.year = year
             m.selected = nil

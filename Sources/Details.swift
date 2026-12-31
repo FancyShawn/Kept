@@ -38,7 +38,7 @@ struct Inspector: View {
                     Image(systemName:a.favorite ? "heart.fill" : "heart")
                         .foregroundStyle(a.favorite ? Color.red : .ink).font(.system(size:17))
                 }.help(a.favorite ? "取消收藏" : "加入收藏")
-            }.padding(.top,41).padding(.bottom,19)
+            }.padding(.top,a.deleted == nil ? 41 : 19).padding(.bottom,19)
             ScrollView {
                 VStack(alignment:.leading,spacing:12) {
                     Button { m.selected = a.id; m.panel = .preview(nil) } label:{
@@ -58,6 +58,9 @@ struct Inspector: View {
                             .padding(.horizontal,8).padding(.vertical,4).background(Color.accentInk.opacity(0.10),in:Capsule())
                     }
                     AssetYearView(m:m,a:a)
+                    if let info = m.insights.entries[a.id], a.deleted == nil {
+                        InsightDetails(info:info)
+                    }
                     if a.kind == .photo && a.deleted == nil {
                         ImageClassification(m:m,asset:a)
                     }
@@ -72,7 +75,7 @@ struct Inspector: View {
                             let status = a.status(group.id)
                             let hit = a.inventoryHits[group.id]
                             HStack {
-                                Text(group.name).lineLimit(1)
+                                Text(m.cat.storageTitle(group)).lineLimit(1).truncationMode(.middle)
                                 Spacer()
                                 Text(status == .listed ? "清单匹配" : status.label)
                                     .foregroundStyle(status == .absent ? Color.warn : status.color)
@@ -110,7 +113,7 @@ struct Inspector: View {
                         } label: {
                             HStack(spacing:9) {
                                 Image(systemName:loc.source.symbol).font(.system(size:14)).frame(width:17).foregroundStyle(Color.muted)
-                                Text(loc.source.name).lineLimit(1)
+                                Text(loc.source.displayName).lineLimit(1)
                                 Spacer(minLength:2)
                                 Text(tag.0).foregroundStyle(tag.1).font(.system(size:12))
                                 Image(systemName:open == loc.id ? "chevron.down" : "chevron.right").font(.system(size:9)).foregroundStyle(Color.muted)
@@ -145,19 +148,22 @@ struct Inspector: View {
                     }
                 }.padding(.bottom,16).padding(.trailing,14)
             }.scrollIndicators(.hidden)
-            Divider().padding(.bottom,12)
-            if a.deleted == nil && m.demo && a.released {
-                Button { m.undoRelease(a) } label: {
-                    Text("撤销模拟释放").frame(maxWidth:.infinity)
-                }.buttonStyle(ActionStyle()).padding(.bottom,8)
-            }
-            Button { m.mark(a) } label: {
-                Label(a.deleted == nil ? "移入回收站…" : "恢复素材",systemImage:a.deleted == nil ? "trash" : "arrow.uturn.backward")
-                    .frame(maxWidth:.infinity)
-            }.buttonStyle(ActionStyle(primary:a.deleted != nil,danger:a.deleted == nil))
-                .disabled(m.busy || m.importWorking).padding(.bottom,a.deleted == nil ? 18 : 8)
-            if a.deleted != nil {
-                PurgeButton(m:m,ids:[a.id]).padding(.bottom,18)
+            if a.deleted == nil {
+                Divider().padding(.bottom,12)
+                if m.demo && a.released {
+                    Button { m.undoRelease(a) } label: {
+                        Text("撤销模拟释放").frame(maxWidth:.infinity)
+                    }.buttonStyle(ActionStyle()).padding(.bottom,8)
+                }
+                if a.appleControlled {
+                    Label("请在 Apple「照片」中删除",systemImage:"photo.on.rectangle.angled")
+                        .font(.callout).foregroundStyle(Color.muted).padding(.bottom,18)
+                        .help("删除后同步图库，在册会更新这项素材的状态。")
+                } else {
+                    Button { m.mark(a) } label: {
+                        Label("移入回收站…",systemImage:"trash").frame(maxWidth:.infinity)
+                    }.buttonStyle(ActionStyle(danger:true)).disabled(m.busy || m.importWorking).padding(.bottom,18)
+                }
             }
         }.padding(.horizontal,19).frame(width:281).background(Color.shelf)
     }
@@ -266,6 +272,12 @@ struct RootView:View {
             }
             .ignoresSafeArea().background(Color.plane).buttonStyle(.plain)
             .task(id:m.analysisJob,priority:.utility) { await m.analyzePhotos() }
+            .task(id:m.cat.current.id) {
+                while !Task.isCancelled {
+                    m.checkAuditSchedule()
+                    do { try await Task.sleep(for:.seconds(3600)) } catch { return }
+                }
+            }
             .tint(Color.accentInk)
             .onChange(of:appearance) { _,mode in mode.apply(to:NSApplication.shared) }
             .onAppear { if !m.cat.appleSources.isEmpty { m.refreshDisks() } }
@@ -317,7 +329,7 @@ private struct AssetYearView:View {
                 Text(a.day+"   ·   "+sizeText(a.bytes)).foregroundStyle(Color.muted)
                 Spacer()
                 Button(a.year == 0 || a.dateDisputed ? "确认年份" : "改年份") {
-                    draft = a.year == 0 ? "" : String(a.year)
+                    draft = m.nearbyYear(a).map(String.init) ?? (a.year == 0 ? "" : String(a.year))
                     error = ""
                     editor = true
                 }.foregroundStyle(Color.accentInk).disabled(m.busy || a.deleted != nil)
@@ -330,6 +342,10 @@ private struct AssetYearView:View {
             .sheet(isPresented:$editor) {
                 VStack(alignment:.leading,spacing:14) {
                     Text("确认拍摄年份").font(.headline)
+                    if let suggested = m.nearbyYear(a) {
+                        Text("同一文件夹中前后相邻的照片均拍于 \(String(suggested)) 年，请核对建议年份。")
+                            .font(.callout).foregroundStyle(Color.accentInk)
+                    }
                     Text(a.name).lineLimit(1).truncationMode(.middle)
                     Text("只调整在册里的年份和保留期限。原件、拍摄信息和项目归属保持不变。")
                         .fixedSize(horizontal:false,vertical:true).foregroundStyle(Color.muted)

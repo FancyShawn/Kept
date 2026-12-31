@@ -45,7 +45,7 @@ struct ImportItemReview:View {
             }
             HStack {
                 if row.allowed && flow.report == nil {
-                    Toggle(row.previousDeletion != nil ? "重新导入此项" : (row.kind == .restore ? "恢复此项" : "导入此项"),isOn:Binding(get:{ flow.selected.contains(row.id) },
+                    Toggle(row.previouslyDeleted ? "重新导入此项" : (row.kind == .restore ? "恢复此项" : "导入此项"),isOn:Binding(get:{ flow.selected.contains(row.id) },
                                                  set:{ _ in flow.toggle(row) })).toggleStyle(.checkbox)
                 }
                 Spacer()
@@ -59,10 +59,10 @@ struct ImportItemReview:View {
         let preview = flow.report == nil ? flow.allocation : nil
         let place = preview?.placement(original.id,balance:flow.balance)
         let row = place?.row ?? original
-        let assigned = place?.target.source.name ?? flow.allocated[row.id]
+        let assigned = place?.target.source.displayName ?? flow.allocated[row.id]
         let issue = flow.report?.errors[row.id]
         return VStack(alignment:.leading,spacing:12) {
-            Text(row.previousDeletion != nil ? "曾彻底删除" : ImportCategory(row).title).font(.headline)
+            Text(row.previouslyDeleted ? "曾经删除" : ImportCategory(row).title).font(.headline)
             if let issue { Text(issue).foregroundStyle(Color.warn) }
             if preview != nil && flow.selected.contains(row.id) && place == nil {
                 Text("空间不足，暂未分配。").foregroundStyle(Color.warn)
@@ -86,7 +86,7 @@ struct ImportItemReview:View {
                     (flow.selected.contains(row.id) ? (row.anchor == nil ? "将添加" : "只补充以下文件") : "勾选后添加")
                 fileList(title+(assigned.map { " · "+$0 } ?? ""),row.writes.map(\.output.name),accent:true)
             }
-            fileList("来源文件",row.incoming.files.map(\.file))
+            fileList("来源文件",row.incoming.files.map { row.incoming.applePhoto == nil ? $0.file : $0.name })
         }.padding(.trailing,8).frame(maxWidth:.infinity,alignment:.leading)
     }
 

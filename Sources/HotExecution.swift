@@ -18,7 +18,7 @@ extension Model {
         guard !demo, cat.workspaceID == expected.workspaceID, cat.current.id == expected.current.id,
               cat.current.revision == expected.current.revision, cat.hotSettings == expected.hotSettings,
               cat.sources.map(\.path) == expected.sources.map(\.path) else {
-            throw CatalogError("图库或热存储设置已变化，请重新检查。")
+            throw CatalogError("图库或存储设置已变化，请重新检查。")
         }
     }
 
@@ -42,7 +42,7 @@ struct HotExecution {
         try HotTarget.check(target.source,in:session.catalog)
         let actual = try HotTarget.space(target.identity)
         guard writing == 0 || actual.free + releasing - target.volume.reserve >= writing else {
-            throw CatalogError("「"+target.source.name+"」实际剩余空间不足，已停止。请接入其他硬盘或调整预留后重新检查。")
+            throw CatalogError("「"+target.source.displayName+"」实际剩余空间不足，已停止。请接入其他硬盘或调整预留后重新检查。")
         }
     }
 
@@ -72,6 +72,12 @@ struct HotExecution {
         if let input = session.input {
             close(try input.openCurrent())
             try session.plan.input.requireDisk()
+            if session.plan.input.isApplePhotos {
+                progress("正在复核 Apple 照片中的所选原件…")
+                let package = try ApplePackage(session.plan.input)
+                let selected = distribution.incoming.values.flatMap { $0.map(\.incoming) }
+                _ = try package.migrationSource(session.plan.input,selection:selected)
+            }
             try DeviceMetadata.requireIdentity(for:input.path,catalog:session.catalog)
         }
         for target in session.targets {
@@ -91,7 +97,7 @@ struct HotExecution {
                 defer { close(dst) }
                 for (index,row) in rows.enumerated() {
                     if index % 10 == 0 { progress("迁移前复核来源 \(index+1) / \(rows.count)") }
-                    for part in row.incoming.files { try reader.verify(reader.reader(part,root:src),expected:part) }
+                    for part in row.incoming.files { try reader.verify(reader.inputReader(part,copy:row.incoming,root:src),expected:part) }
                     for part in row.anchor?.files ?? [] { try reader.verify(reader.reader(part,root:dst),expected:part) }
                     for write in row.writes { try ensureVacant(write,in:dst,on:target.identity.device) }
                 }
@@ -124,20 +130,20 @@ struct HotExecution {
             guard let rows = distribution.moves[target.id], !rows.isEmpty else { continue }
             try Task.checkCancellation()
             let writer = writer(from:mac.source,identity:mac.identity,to:target,rows:rows)
-            let report = writer.runRows(rows) { progress("迁移到 "+target.source.name+" · "+$0) }
+            let report = writer.runRows(rows) { progress("迁移到 "+target.source.displayName+" · "+$0) }
             if report.cancelled { throw CancellationError() }
             guard report.finished.count == rows.count else {
                 throw CatalogError(report.errors.values.first ?? "迁移复制未完成。")
             }
             guard var next = value.sources.first(where:{ $0.id == target.id }) else {
-                throw CatalogError("热存储位置已变化。")
+                throw CatalogError("原件位置已变化。")
             }
             let written = Set(rows.flatMap { $0.writes.map { $0.relative.lowercased() } })
             next.copies.removeAll { $0.files.contains { written.contains($0.file.lowercased()) } }
             next.inventory = nil
             next.connected = true
             for (index,row) in rows.enumerated() {
-                progress("校验迁移副本 \(index+1) / \(rows.count) · "+target.source.name)
+                progress("校验迁移副本 \(index+1) / \(rows.count) · "+target.source.displayName)
                 try migration(writer,row).verify()
                 var copy = row.incoming
                 copy.files = row.writes.map { write in
@@ -205,7 +211,7 @@ struct HotExecution {
                     // available capacity. Never rely solely on predicted savings.
                     try checkSpace(target,writing:HotDistribution.bytes(rows))
                     let writer = writer(from:session.plan.input,identity:input,to:target,rows:rows,project:session.plan.selectedProject)
-                    let report = writer.runRows(rows,recheckMetadata:true) { progress(target.source.name+" · "+$0) }
+                    let report = writer.runRows(rows,recheckMetadata:true) { progress(target.source.displayName+" · "+$0) }
                     result.report.cancelled = report.cancelled
                     result.report.files += report.files
                     result.report.bytes += report.bytes
@@ -214,7 +220,7 @@ struct HotExecution {
                     result.report.errors.merge(report.errors) { a,_ in a }
                     result.warn(report.warning)
                     if report.files > 0 || !report.finished.isEmpty {
-                        progress("正在核对 "+target.source.name+" 的导入记录…")
+                        progress("正在核对 "+target.source.displayName+" 的导入记录…")
                         var indexed:Source?
                         do {
                             // Finish indexing the successful subset even on cancellation.
@@ -226,7 +232,7 @@ struct HotExecution {
                                 return scanned
                             }.value
                         } catch {
-                            result.warn("已写入「"+target.source.name+"」，请重新扫描该目录。"+error.localizedDescription)
+                            result.warn("已写入「"+target.source.displayName+"」，请重新扫描该目录。"+error.localizedDescription)
                         }
                         if let draft, draft.id == session.plan.selectedProject?.id, !value.projects.contains(where:{ $0.id == draft.id }) {
                             value.projects.append(draft)

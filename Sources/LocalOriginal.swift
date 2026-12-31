@@ -105,7 +105,7 @@ struct LocalOriginal {
         return true
     }
 
-    private static func file(_ component:Component,at location:Location,catalog:Catalog,mounts:PreviewMounts) -> URL? {
+    static func file(_ component:Component,at location:Location,catalog:Catalog,mounts:PreviewMounts) -> URL? {
         let source = location.source
         if source.isApplePhotos {
             guard !Task.isCancelled, let mounted = source.mountedPhotos(MountedDisk.list(mounts)),
@@ -131,7 +131,7 @@ struct LocalOriginal {
         return url
     }
 
-    private static func decode(_ url:URL,limit:Int) -> CGImage? {
+    static func decode(_ url:URL,limit:Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(src,0,[
             kCGImageSourceCreateThumbnailFromImageAlways:true,

@@ -20,9 +20,9 @@ struct ImportRow: Identifiable {
     var anchor: CopyInfo?
     var writes: [Addition] = []
     var restores: [Component] = []
-    var previousDeletion:Date?
+    var previouslyDeleted = false
     var bytes: Int64 { writes.reduce(0) { $0 + $1.part.size } }
-    var recommended: Bool { previousDeletion == nil && (kind == .fresh || kind == .fill || kind == .restore) }
+    var recommended: Bool { !previouslyDeleted && (kind == .fresh || kind == .fill || kind == .restore) }
     var allowed: Bool { !writes.isEmpty || (kind == .restore && !restores.isEmpty) }
     var extensions: String { writes.map(\.part.ext).joined(separator:" + ") }
 }
@@ -47,15 +47,11 @@ struct ImportPlan {
         selectedProject = project
         var planner = Planner(target:destination,library:library,project:project)
         let skipped = (destination.folderRules ?? [:]).compactMap { $0.value == .skip ? $0.key.lowercased()+"/" : nil }
-        var purged = [String:Date]()
-        for (id,record) in library.current.purgeHistory ?? [:] where record.reimported == nil {
-            purged[id] = record.date
-            if let motion = record.motion { purged[motion] = max(purged[motion] ?? .distantPast,record.date) }
-        }
+        let purged = library.current.suppressedIDs
         self.rows = planner.build(input.copies).map { original in
             var row = original
             if row.allowed {
-                row.previousDeletion = row.incoming.files.compactMap { purged[$0.hash] }.max()
+                row.previouslyDeleted = row.incoming.files.contains { purged.contains($0.hash) }
             }
             guard !skipped.isEmpty, row.writes.contains(where:{ write in
                 let relative = write.relative.lowercased()
@@ -162,7 +158,13 @@ private struct Planner {
         }
         var rows = [ImportRow]()
         for key in order {
-            let group = groups[key]!
+            var group = groups[key]!
+            if group.count > 1, group[0].applePhoto != nil {
+                // Keep a complete Live Photo from one UUID. Never splice the
+                // motion component of another Photos asset into a still.
+                group.sort { ($0.applePhoto?.local == true ? $0.files.count : 0) >
+                             ($1.applePhoto?.local == true ? $1.files.count : 0) }
+            }
             var best = group[0]
             var conflict = false
             for extra in group.dropFirst() {
@@ -170,7 +172,8 @@ private struct Planner {
                 for part in extra.files.dropFirst() {
                     if let existing = best.files.first(where: { $0.ext == part.ext }) {
                         if existing.hash != part.hash { conflict = true }
-                    } else { best.files.append(part) }
+                    } else if best.applePhoto == nil { best.files.append(part) }
+                    else { conflict = true }
                 }
             }
             // A deletion applies to every export of this original, even if a
@@ -206,6 +209,16 @@ private struct Planner {
             ImportRow(incoming:c,kind:kind,detail:message,anchor:anchor)
         }
         if c.files.contains(where:{ deleted.contains($0.hash) }) { return stop("保留全局删除标记",.removed) }
+        if let photo = c.applePhoto {
+            guard photo.local else { return stop("缺少完整原件，请在 Apple 照片中下载原件并重新同步。") }
+            let ext = photo.originalExtension.uppercased()
+            guard ScannerEngine.images.contains(ext) || ScannerEngine.movies.contains(ext),
+                  c.files.allSatisfy({ part in
+                      let suffix = (part.name as NSString).pathExtension.uppercased()
+                      return !part.name.hasPrefix(".") && !part.name.contains("\0") &&
+                          (suffix == part.ext || (["JPG","JPEG"].contains(suffix) && ["JPG","JPEG"].contains(part.ext)))
+                  }) else { return stop("原件格式或文件名不受支持，已跳过。") }
+        }
         if c.files.contains(where:{ $0.size == 0 }) { return stop("存在空文件，暂不导入") }
         let hasMovie = media.contains { $0.ext == "MOV" }
         let sameNamePair = main.still && hasMovie
@@ -248,15 +261,16 @@ private struct Planner {
         if selectedProject?.excluded.contains(c.id) == true {
             return stop("已手动移出该项目，请先核对项目归属")
         }
+        let filename = c.applePhoto == nil ? main.file : main.name
         var project = selectedProject?.name ?? knownProjects[c.id]
         if project == nil && libraryEdits[c.id] == nil {
-            let annual = UploadLayout.join(archive.relativeDirectory(year) ?? "",archive.suffix(main.file))
+            let annual = UploadLayout.join(archive.relativeDirectory(year) ?? "",archive.suffix(filename))
             if case .project(let id) = target.ruleForFile(annual) {
                 project = projects.first { $0.id == id && !$0.excluded.contains(c.id) }?.name
             }
         }
         let folder = archive.relativeDirectory(year,project:project)
-        let intended = UploadLayout.join(folder ?? "",(archive.suffix(main.file,project:project) as NSString).deletingPathExtension)
+        let intended = UploadLayout.join(folder ?? "",(archive.suffix(filename,project:project) as NSString).deletingPathExtension)
         var anchor = existing.first
         var nearby = paths[stem] ?? []
         if folder != nil, intended.lowercased() != stem {
@@ -334,7 +348,7 @@ private struct Planner {
         let additions = c.files.map {
             Addition(part:$0,relative:base+"."+($0.file as NSString).pathExtension)
         }
-        let knownElsewhere = known.contains(c.id)
+        let knownElsewhere = c.applePhoto == nil && known.contains(c.id)
         let kind:ImportClass = manual ? .review : (knownElsewhere ? .replica : .fresh)
         let message = manual ? reviewReason : (knownElsewhere ? "可选择为目标增加副本" :
             (counter > 1 ? "同名不同内容，已另取文件名" : (project.map { "归入项目「"+$0+"」" } ?? "归入年度相册")))

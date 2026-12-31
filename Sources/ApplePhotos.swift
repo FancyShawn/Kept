@@ -11,15 +11,48 @@ struct ApplePhoto:Codable {
     let albums:[String]
     let local:Bool
     let originalExtension:String
+    // The catalog path is UUID/display name. Read only the two known
+    // originals inside Photos, never a path supplied by the display name.
+    func relativePath(_ part:Component,in copy:CopyInfo) -> String? {
+        guard UUID(uuidString:uuid) != nil, !originalExtension.isEmpty,
+              !originalExtension.contains("/"), !originalExtension.contains("\0"),
+              part.file == uuid+"/"+part.name else { return nil }
+        let suffix = part.file == copy.primary ? "."+originalExtension : "_3.mov"
+        return "originals/\(uuid.prefix(1))/\(uuid)"+suffix
+    }
+
     static func placeholder(_ library:String,_ uuid:String,_ index:Int) -> String {
         SHA256.hash(data:Data("photos:\(library):\(uuid):\(index)".utf8)).map { String(format:"%02x",$0) }.joined()
     }
 }
 
+// Only previously visible items can be mirrored here. Do not fetch
+// original files, posters or metadata from Recently Deleted.
+struct AppleTrashItem:Codable,Identifiable {
+    let uuid:String
+    let hash:String
+    let name:String
+    var id:String { uuid }
+}
+
 extension Source {
     var isApplePhotos:Bool { appleLibraryID != nil }
+    // Keep only the ID mapping for matches that still exist in this
+    // library. Rebuild it on each successful sync, never on disconnect.
+    mutating func compactAppleMatches(_ hidden:Set<String>) {
+        guard isApplePhotos, !hidden.isEmpty else { return }
+        var matches = appleMatches ?? [:]
+        copies.removeAll { copy in
+            guard !copy.files.isEmpty, hidden.contains(copy.id), let uuid = copy.applePhoto?.uuid else { return false }
+            matches[uuid] = copy.id
+            return true
+        }
+        appleTrash?.removeAll { hidden.contains($0.hash) }
+        if appleTrash?.isEmpty == true { appleTrash = nil }
+        appleMatches = matches.isEmpty ? nil : matches
+    }
     var photoDeviceName:String {
-        MountedDisk.root(of:path).map { ($0 as NSString).lastPathComponent } ?? "Mac 本机"
+        MountedDisk.root(of:path).map { ($0 as NSString).lastPathComponent } ?? MacModel.current.rawValue
     }
     func mountedPhotos(_ disks:[MountedDisk]) -> Source? {
         guard isApplePhotos else { return nil }
@@ -45,6 +78,8 @@ extension Catalog {
               !allSources.contains(where:{ $0.id != source.id && $0.appleLibraryID == uuid }) else {
             throw CatalogError("这个 Apple 照片图库已接入，请从「同步 Apple 照片」更新。")
         }
+        var visible = source
+        visible.compactAppleMatches(current.suppressedIDs)
         if let index = sources.firstIndex(where:{ $0.id == source.id }) {
             guard sources[index].appleLibraryID == uuid else { throw CatalogError("图库身份已变化，保留上次记录。") }
             // An iCloud-only asset acquires a real content ID on the first
@@ -55,14 +90,24 @@ extension Catalog {
             }
             if !pending.isEmpty {
                 var library = current
-                for copy in source.copies {
+                for copy in visible.copies {
                     guard let id = copy.applePhoto?.uuid, let prior = pending[id], prior != copy.id else { continue }
                     library.promotePhoto(prior,to:copy.id)
                 }
                 libraries[activeIndex] = library
             }
-            sources[index] = source
-        } else { sources.append(source) }
+            let prior = sources[index]
+            sources[index] = visible
+            var gone = Set(prior.copies.map(\.id))
+            gone.formUnion((prior.appleTrash ?? []).map(\.hash))
+            for remaining in sources {
+                gone.subtract(remaining.copies.map(\.id))
+                gone.subtract((remaining.previousCopies ?? []).map(\.id))
+                gone.subtract((remaining.appleTrash ?? []).map(\.hash))
+            }
+            libraries[activeIndex].forgetMetadata(gone)
+            libraries[activeIndex].refreshPurgeLocations([source])
+        } else { sources.append(visible) }
     }
 }
 
@@ -106,10 +151,7 @@ struct ApplePackage {
     }
 
     func original(_ file:Component,copy:CopyInfo) -> URL? {
-        guard let photo = copy.applePhoto, UUID(uuidString:photo.uuid) != nil,
-              !photo.originalExtension.contains("/"), let stamp = file.scanStamp else { return nil }
-        let suffix = file.file == copy.primary ? "."+photo.originalExtension : "_3.mov"
-        let path = "originals/\(photo.uuid.prefix(1))/\(photo.uuid)"+suffix
+        guard let path = copy.applePhoto?.relativePath(file,in:copy), let stamp = file.scanStamp else { return nil }
         guard let value = info(path), value.st_size == file.size, stamp == LocalOriginal.stamp(value) else { return nil }
         return url(path)
     }
@@ -128,7 +170,7 @@ struct ApplePackage {
 
     // SQLite can create -shm or recover a WAL even during reads. Give it an
     // isolated copy of a stable database + WAL pair, never the user's files.
-    func index() throws -> AppleIndex {
+    func index(known:Set<String> = []) throws -> AppleIndex {
         let manager = FileManager.default
         let work = manager.temporaryDirectory.appendingPathComponent("KeptPhotos-"+UUID().uuidString)
         try manager.createDirectory(at:work,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -162,7 +204,7 @@ struct ApplePackage {
         // macOS read-only SQLite expects both sidecars to exist in WAL mode.
         if before["-wal"] == nil { try Data().write(to:URL(fileURLWithPath:db.path+"-wal")) }
         try Data().write(to:URL(fileURLWithPath:db.path+"-shm"))
-        return try AppleIndex.read(db)
+        return try AppleIndex.read(db,known:known)
     }
 }
 
@@ -180,10 +222,11 @@ struct AppleIndex {
     }
     let uuid:String
     let rows:[Row]
+    let recentlyDeleted:Set<String>
 
     // Photos uses Core Data. Relation numbers vary with the model version.
     // Accept only known numeric table/column patterns, never raw identifiers.
-    static func read(_ file:URL) throws -> Self {
+    static func read(_ file:URL,known:Set<String> = []) throws -> Self {
         let unsupported = CatalogError("无法识别这个 Photos 图库版本或索引不完整，原有记录未更改。")
         var handle:OpaquePointer?
         defer { sqlite3_close(handle) }
@@ -265,7 +308,29 @@ struct AppleIndex {
             }
             if prior == cursor { break }
         }
-        return Self(uuid:uuid,rows:rows)
+        var recent = Set<String>()
+        let missing = Array(known.subtracting(rows.map(\.uuid)))
+        // Scope the lookup to missing, previously indexed UUIDs. Any query
+        // failure invalidates the entire scan, including apparent deletions.
+        for start in stride(from:0,to:missing.count,by:400) {
+            let batch = missing[start..<min(missing.count,start+400)]
+            let parameters = Array(repeating:"?",count:batch.count).joined(separator:",")
+            let sql = "SELECT ZUUID FROM ZASSET WHERE ZTRASHEDSTATE=1 AND ZHIDDEN=0 AND ZUUID IN (\(parameters))"
+            var raw:OpaquePointer?
+            guard sqlite3_prepare_v2(db,sql,-1,&raw,nil) == SQLITE_OK, let stmt = raw else { throw unsupported }
+            defer { sqlite3_finalize(stmt) }
+            for (i,id) in batch.enumerated() {
+                guard sqlite3_bind_text(stmt,Int32(i+1),id,-1,unsafeBitCast(-1,to:sqlite3_destructor_type.self)) == SQLITE_OK else { throw unsupported }
+            }
+            var status = sqlite3_step(stmt)
+            while status == SQLITE_ROW {
+                try Task.checkCancellation()
+                recent.insert(string(stmt,0))
+                status = sqlite3_step(stmt)
+            }
+            guard status == SQLITE_DONE else { throw unsupported }
+        }
+        return Self(uuid:uuid,rows:rows,recentlyDeleted:recent)
     }
 }
 
@@ -289,9 +354,43 @@ extension ApplePackage {
         return source
     }
 
+    // Migrate the registered selection only. A fresh, read-only snapshot
+    // excludes hidden/deleted items. New arrivals require an explicit sync.
+    func migrationSource(_ source:Source,selection:[CopyInfo]? = nil) throws -> Source {
+        let snapshot = try index()
+        let changed = CatalogError("Apple 照片图库已变化，请重新同步后再迁移。")
+        guard snapshot.uuid == source.appleLibraryID else { throw changed }
+        var active = [String:AppleIndex.Row]()
+        for row in snapshot.rows {
+            guard active.updateValue(row,forKey:row.uuid) == nil else { throw changed }
+        }
+        var result = source
+        result.copies = []
+        for var copy in selection ?? source.copies {
+            try Task.checkCancellation()
+            guard let photo = copy.applePhoto, let row = active[photo.uuid] else {
+                if selection != nil { throw changed }
+                continue
+            }
+            let available = photo.local && photo.originalExtension == (row.file as NSString).pathExtension &&
+                (!row.live || copy.files.count == 2) && copy.files.allSatisfy { original($0,copy:copy) != nil }
+            if selection != nil {
+                guard available, copy.day == row.day, photo.favorite == row.favorite else { throw changed }
+            }
+            copy.day = row.day
+            copy.applePhoto = ApplePhoto(uuid:photo.uuid,favorite:row.favorite,albums:row.albums,
+                                          local:available,originalExtension:photo.originalExtension)
+            result.copies.append(copy)
+        }
+        close(try identity.openCurrent())
+        return result
+    }
+
     func scan(_ source:Source,cache:URL,skipPreviews:Set<String> = [],progress:@Sendable (String)->Void) async throws -> Source {
         try Task.checkCancellation()
-        let index = try self.index()
+        var known = Set(source.copies.compactMap { $0.applePhoto?.uuid })
+        known.formUnion((source.appleTrash ?? []).map(\.uuid))
+        let index = try self.index(known:known)
         guard source.appleLibraryID == "" || source.appleLibraryID == index.uuid else {
             throw CatalogError("这个位置的图库身份已变化，已保留原索引。")
         }
@@ -302,10 +401,19 @@ extension ApplePackage {
         var result = source
         result.appleLibraryID = index.uuid
         result.copies = []
+        result.appleMatches = nil
+        var priorHashes = source.appleMatches ?? [:]
+        for item in source.appleTrash ?? [] { priorHashes[item.uuid] = item.hash }
+        var trash = (source.appleTrash ?? []).filter { index.recentlyDeleted.contains($0.uuid) }
+        for id in index.recentlyDeleted {
+            guard let copy = old[id], !skipPreviews.contains(copy.id) else { continue }
+            trash.append(AppleTrashItem(uuid:id,hash:copy.id,name:copy.files[0].name))
+        }
+        result.appleTrash = trash.isEmpty ? nil : trash
         for (i,row) in index.rows.enumerated() {
             try Task.checkCancellation()
             if i % 25 == 0 { progress("同步「\(source.name)」 · \(i + 1) / \(index.rows.count)") }
-            let copy = try await makeCopy(row,previous:old[row.uuid],library:index.uuid,cache:cache,skipPreviews:skipPreviews)
+            let copy = try await makeCopy(row,previous:old[row.uuid],priorHash:priorHashes[row.uuid],library:index.uuid,cache:cache,skipPreviews:skipPreviews)
             result.copies.append(copy)
         }
         try Task.checkCancellation()
@@ -319,7 +427,7 @@ extension ApplePackage {
         return result
     }
 
-    private func makeCopy(_ row:AppleIndex.Row,previous:CopyInfo?,library:String,cache:URL,skipPreviews:Set<String>) async throws -> CopyInfo {
+    private func makeCopy(_ row:AppleIndex.Row,previous:CopyInfo?,priorHash:String?,library:String,cache:URL,skipPreviews:Set<String>) async throws -> CopyInfo {
         let base = "originals/\(row.uuid.prefix(1))/\(row.uuid)"
         let primaryExt = (row.file as NSString).pathExtension
         let name = row.original.isEmpty || ["..","/","."].contains(row.original) ? row.uuid+"."+primaryExt : row.original
@@ -340,7 +448,7 @@ extension ApplePackage {
                 else { part.hash = try ScannerEngine.digest(url(path)) }
                 part.scanStamp = stamp
                 if ScannerEngine.movies.contains(ext) { part.videoStamp = stamp }
-                if !skipPreviews.contains(part.hash) {
+                if !skipPreviews.contains(part.hash) && !skipPreviews.contains(files.first?.hash ?? part.hash) {
                     await LocalPreview.generate(url(path),component:part,primary:index == 0,cache:cache)
                 }
                 guard let after = info(path), LocalOriginal.stamp(after) == stamp else {
@@ -348,7 +456,7 @@ extension ApplePackage {
                 }
             } else {
                 // Never match a cloud placeholder to a real file by name or size.
-                part.hash = prior?.hash ?? ApplePhoto.placeholder(library,row.uuid,index)
+                part.hash = prior?.hash ?? (index == 0 ? priorHash : nil) ?? ApplePhoto.placeholder(library,row.uuid,index)
                 if index == 0 && !skipPreviews.contains(part.hash) && !LocalPreview.present(LocalPreview.poster(part.hash,in:cache)) {
                     for suffix in ["_1_105_c.jpeg","_1_201_a.jpeg","_1_102_o.jpeg"] {
                         let thumbnail = "resources/derivatives/\(row.uuid.prefix(1))/\(row.uuid)"+suffix

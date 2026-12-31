@@ -113,7 +113,7 @@ struct OfflineViewer<Header:View>:View {
                 } else if !a.sample {
                     Menu {
                         ForEach(a.locations.filter { !$0.source.isApplePhotos }) { loc in
-                            Button(loc.source.name+"  ·  "+loc.copy.primary) { m.revealOriginal(loc) }
+                            Button(loc.source.displayName+"  ·  "+loc.copy.primary) { m.revealOriginal(loc) }
                         }
                     } label:{ Label("在访达中取原片",systemImage:"folder") }
                         .fixedSize().help("选择后将访问原片和附件，可能唤醒硬盘或下载文件")
@@ -171,7 +171,7 @@ struct PreviewStatus:View {
                     .foregroundStyle(Color.muted)
             } else if let s = summary {
                 HStack {
-                    Label("Mac 本机",systemImage:"internaldrive").font(.headline)
+                    Label(MacModel.current.rawValue,systemImage:MacModel.current.symbol).font(.headline)
                     Spacer()
                     Text(sizeText(s.bytes)).font(.headline).monospacedDigit()
                 }
@@ -192,7 +192,7 @@ struct PreviewStatus:View {
                             ForEach(m.cat.sources) { src in
                                 if let count = s.candidates[src.id] {
                                     HStack {
-                                        Label(src.name,systemImage:src.symbol).lineLimit(1)
+                                        Label(src.displayName,systemImage:src.symbol).lineLimit(1)
                                         Spacer()
                                         Text("可尝试 \(count) 份").foregroundStyle(Color.muted)
                                         Button("补齐预览") { m.fillPreviews(s,from:src) }

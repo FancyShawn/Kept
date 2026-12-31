@@ -9,9 +9,10 @@ struct ManualSyncPanel:View {
     @State private var demoSource:Source?
     @State private var inventory:Source?
     @State private var message = ""
-    private enum Filter:String,CaseIterable { case missing = "待补传", misplaced = "目录待整理", review = "待核实与冲突", all = "全部" }
+    private enum Filter:String,CaseIterable { case missing = "待补传", misplaced = "目录待整理", review = "待核对", all = "全部" }
     @State private var filter = Filter.all
     @State private var editingLayout = false
+    @State private var showingDetails = false
     var initialYear:Int? = nil
     @State private var work:Task<Void,Never>?
     @State private var progress = ""
@@ -31,7 +32,7 @@ struct ManualSyncPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:14) {
-                Text("年度校验").font(.title2.bold())
+                Text("按年检查备份").font(.title2.bold())
                 Text(source.name).foregroundStyle(Color.muted).lineLimit(1)
                 if m.demo { Text("演示 · 关闭后重置").font(.caption).foregroundStyle(Color.warn) }
                 Spacer()
@@ -45,8 +46,7 @@ struct ManualSyncPanel:View {
                 Button("关闭") { work?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let plan {
-                stats(plan)
-                actions(plan).disabled(work != nil || m.busy)
+                summary(plan)
                 if m.busy {
                     HStack {
                         ProgressView().controlSize(.small)
@@ -64,12 +64,12 @@ struct ManualSyncPanel:View {
                 } else if !message.isEmpty {
                     Text(message).font(.callout).foregroundStyle(Color.warn).fixedSize(horizontal:false,vertical:true)
                 }
-                results(plan).disabled(m.busy)
-                Text("请用客户端手动补传，保留原件，完成后点「重新校验」。清单匹配无法证明内容一致。")
-                    .font(.callout).foregroundStyle(Color.muted)
+                if !plan.rows.isEmpty { results(plan).disabled(m.busy || work != nil) }
+                Divider().padding(.top,4)
+                actions(plan).disabled(work != nil || m.busy)
             } else {
                 ContentUnavailableView("尚无可按年核对的素材",systemImage:"calendar.badge.exclamationmark",
-                    description:Text("请先导入素材，核对年份和目标组的备份规则。"))
+                    description:Text("请先导入素材，或查看这层备份的范围。"))
                     .frame(height:210)
             }
         }.padding(22).frame(width:800).background(Color.shelf).tint(.accentInk)
@@ -94,70 +94,99 @@ struct ManualSyncPanel:View {
         .onDisappear { work?.cancel() }
     }
 
-    private func stats(_ p:ManualPlan) -> some View {
-        VStack(alignment:.leading,spacing:8) {
-            HStack {
-                Text("标准目录").foregroundStyle(Color.muted)
-                Text(p.directory).font(.headline).lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled).help(p.directory)
-                Spacer()
-                if p.projectCount > 0 { Text("项目优先 · \(p.projectCount) 项").foregroundStyle(Color.accentInk) }
-                Button("年度子目录…") { editingLayout = true }.disabled(work != nil)
-            }
-            HStack {
-                Text(p.evidence == nil ? "补传数量待核实" : "待补传 \(p.uploads.count) 个文件 · "+sizeText(p.uploadBytes)).font(.headline)
-                    .foregroundStyle(p.uploads.isEmpty ? Color.muted : Color.accentInk)
-                Spacer()
-                Text("计划 \(p.assets) 项 · \(p.files.count) 个文件 · "+sizeText(p.bytes))
-                    .help("\(p.bytes) 字节").foregroundStyle(Color.muted)
-            }.monospacedDigit()
-            HStack {
-                Text(p.evidence ?? "暂无本轮证据 · 待核实不代表缺失").foregroundStyle(Color.muted)
-                Spacer()
-                Text(p.status).foregroundStyle(p.aligned ? Color.accentInk : Color.warn)
-            }.font(.callout)
-        }.padding(12).background(Color.plane,in:RoundedRectangle(cornerRadius:10))
-    }
-    private func guidance(_ p:ManualPlan) -> String {
-        if p.relativeFolder == nil && !p.needsWholePosition { return "当前盘点范围不含标准目录，已暂停补传建议。请核对资产库名称、介质根目录和接入位置。" }
-        if !p.misplaced.isEmpty { return "「目录待整理」中的文件已经找到。请核对项目、年份和实际目录，勿重复上传。手动整理后重新盘点整个位置。" }
-        if p.aligned { return "本次计划均有匹配。可在「全部」查看目标端的实际路径。请保留原件。" }
-        if p.needsWholePosition {
-            let folder = p.year == 0 ? ArchiveRule.undated : String(p.year)
-            return "有项目的传到「项目 / 项目名」，其余传到「年度 / "+folder+"」。传完请重新盘点整个相册。"
+    // Only recommend a transfer when comparison found a complete source
+    // and the target was checked. A blocked source is not an empty upload.
+    private func notice(_ p:ManualPlan) -> (title:String,hint:String) {
+        if p.rows.isEmpty { return ("本年度没有需要核对的文件","可以切换到其他年份。") }
+        if filter == .missing && !p.uploads.isEmpty {
+            return ("\(p.uploads.count) 个文件待补传 · "+sizeText(p.uploadBytes),
+                    "先确认备份中的文件没有改名。用访达或云盘客户端补传，保留原件，再重新校验。")
         }
-        if p.evidence != nil { return "按「资产库 / 年度 / 年份」补传。请先排除改名、漏扫和同名冲突。" }
-        if p.stale { return "素材或目录已变化，请用最新的目标清单重新校验。" }
-        return "请先盘点整个位置以检查错放文件。单独导入年份清单只能核对所选目录内的文件。"
+        if filter == .misplaced {
+            return ("\(p.misplaced.count) 个文件放在其他目录","这些文件已找到，无需重复上传。整理后请重新校验整个位置。")
+        }
+        if p.rows.contains(where:{ $0.state == .review && $0.file == nil }) {
+            return ("有素材暂时无法核对","请在图库中核对原件和附件。只有找到一份完整来源，才能判断备份缺少哪些文件。")
+        }
+        if p.relativeFolder == nil && !p.needsWholePosition {
+            return ("备份目录不在检查范围内","请核对位置和目录设置，再检查整个位置。")
+        }
+        if p.aligned {
+            let hint = p.rows.contains { $0.state == .match }
+                ? "文件名和大小相符，尚未验证全部文件的内容。" : "这批文件的内容已核对。"
+            return (p.status,hint)
+        }
+        if p.evidence == nil {
+            return (p.stale ? "素材或目录已变化" : "还没有可用的检查结果","请重新校验这个位置，或导入最新清单。")
+        }
+        if p.issues > p.uploads.count {
+            return ("还有 \(p.issues-p.uploads.count) 项需要核对","请检查下方标记的文件，核对前保留两边的原件。")
+        }
+        return (p.status,"可按分类查看每个文件的检查结果。")
     }
-    @ViewBuilder private func actions(_ p:ManualPlan) -> some View {
-        VStack(alignment:.leading,spacing:10) {
-            Text(guidance(p)).fixedSize(horizontal:false,vertical:true).lineSpacing(3)
-            HStack(spacing:10) {
-                if m.demo {
-                    Button("重新校验") {
-                        load(p.year)
-                        message = "仅使用演示数据核对，没有访问实际设备。"
-                    }.buttonStyle(ActionStyle(primary:true))
-                } else if p.needsWholePosition || !p.misplaced.isEmpty || p.relativeFolder == nil {
-                    Button("重新校验") { inventory = current }.buttonStyle(ActionStyle(primary:true))
-                } else {
-                    Menu("重新校验") {
-                        Button("导入年度清单…") { select(p,recovered:false) }
-                        Button("校验独立下载的年度目录…") { select(p,recovered:true) }
-                        Button("校验整个位置…") { inventory = current }
-                    }.fixedSize()
+
+    private func summary(_ p:ManualPlan) -> some View {
+        let text = notice(p)
+        return HStack(spacing:14) {
+            Image(systemName:p.aligned && p.misplaced.isEmpty ? "checkmark.circle" : "info.circle")
+                .font(.system(size:20)).foregroundStyle(p.aligned ? Color.accentInk : Color.muted)
+            VStack(alignment:.leading,spacing:5) {
+                Text(text.title).font(.headline)
+                Text(text.hint).font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
+            }
+            Spacer()
+            if p.rows.contains(where:{ $0.state == .review && $0.file == nil }) {
+                Button("在图库查看") {
+                    m.go(.all)
+                    m.year = p.year == 0 ? -1 : p.year
+                    dismiss()
+                }.buttonStyle(ActionStyle()).disabled(m.busy || work != nil)
+            }
+        }.padding(14).background(Color.surface,in:RoundedRectangle(cornerRadius:11))
+    }
+
+    private func actions(_ p:ManualPlan) -> some View {
+        HStack(spacing:14) {
+            Button { showingDetails = true } label:{
+                Label("检查详情",systemImage:"info.circle")
+            }.buttonStyle(.plain).foregroundStyle(Color.muted)
+                .popover(isPresented:$showingDetails) {
+                    VStack(alignment:.leading,spacing:10) {
+                        Text("备份目录").font(.headline)
+                        Text(p.directory).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                        if let evidence = p.evidence { Text(evidence).foregroundStyle(Color.muted) }
+                        if !p.files.isEmpty {
+                            Text("\(p.files.count) 个来源文件 · "+sizeText(p.bytes)).monospacedDigit()
+                        }
+                        if p.projectCount > 0 { Text("项目目录优先 · \(p.projectCount) 项") }
+                        Button("设置年度子目录…") { showingDetails = false; editingLayout = true }
+                    }.padding(18).frame(width:360,alignment:.leading)
                 }
-                Spacer()
-                Menu("导出") {
-                    Button("导出核对单…") { export(p) }
-                    if !m.demo && !p.needsWholePosition {
-                        Button("另存清单工具…") { saveTool() }
-                    }
+            Spacer()
+            Menu("导出") {
+                Button("导出核对单…") { export(p) }
+                if !m.demo && !p.needsWholePosition {
+                    Button("另存清单工具…") { saveTool() }
+                }
+            }.fixedSize()
+            if m.demo {
+                Button("重新校验") {
+                    load(p.year)
+                    message = "仅使用演示数据核对，没有访问实际设备。"
+                }.buttonStyle(ActionStyle(primary:true))
+            } else if p.needsWholePosition || !p.misplaced.isEmpty || p.relativeFolder == nil {
+                Button("重新校验…") { inventory = current }.buttonStyle(ActionStyle(primary:true))
+            } else {
+                Menu("重新校验") {
+                    Button("校验整个位置…") { inventory = current }
+                    Divider()
+                    Button("导入年度清单…") { select(p,recovered:false) }
+                    Button("校验独立下载的年度目录…") { select(p,recovered:true) }
                 }.fixedSize()
             }
         }
     }
+
     private func results(_ p:ManualPlan) -> some View {
         let visible:[ManualPlan.Row]
         switch filter {
@@ -167,12 +196,17 @@ struct ManualSyncPanel:View {
         case .review: visible = p.rows.filter { !$0.state.ok && $0.state != .missing }
         }
         return VStack(spacing:6) {
-            Picker("筛选",selection:$filter) {
-                Text(p.evidence == nil ? "待补传 —" : "待补传 \(p.uploads.count)").tag(Filter.missing)
-                Text("目录待整理 \(p.misplaced.count)").tag(Filter.misplaced)
-                Text("待核实与冲突 \(p.issues-p.uploads.count)").tag(Filter.review)
-                Text("全部 \(p.rows.count)").tag(Filter.all)
-            }.pickerStyle(.segmented).labelsHidden()
+            let review = p.issues-p.uploads.count
+            // If a single category already contains all rows, a filter
+            // would simply repeat the result above.
+            if [p.uploads.count,p.misplaced.count,review].contains(where:{ $0 > 0 && $0 < p.rows.count }) {
+                Picker("筛选",selection:$filter) {
+                    if !p.uploads.isEmpty { Text("待补传 \(p.uploads.count)").tag(Filter.missing) }
+                    if !p.misplaced.isEmpty { Text("目录待整理 \(p.misplaced.count)").tag(Filter.misplaced) }
+                    if review > 0 { Text("待核对 \(review)").tag(Filter.review) }
+                    Text("全部 \(p.rows.count)").tag(Filter.all)
+                }.pickerStyle(.segmented).labelsHidden()
+            }
             ScrollView {
                 LazyVStack(spacing:0) {
                     if visible.isEmpty { Text("此分类暂无文件").foregroundStyle(Color.muted).padding() }
@@ -189,7 +223,7 @@ struct ManualSyncPanel:View {
                                 if row.placement != nil, let folder = row.suggestedDirectory {
                                     Text("建议目录　"+folder).foregroundStyle(Color.accentInk).help(folder)
                                 }
-                                if row.state != .missing {
+                                if row.state != .missing && !(row.state == .review && row.file == nil) {
                                     Text(row.detail).font(.caption).foregroundStyle(Color.muted).help(row.detail)
                                 }
                             }.lineLimit(1).truncationMode(.middle).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
@@ -213,11 +247,11 @@ struct ManualSyncPanel:View {
                                     }
                                 }
                             }
-                        }.font(.callout).padding(.vertical,7)
+                        }.font(.callout).padding(.vertical,10)
                         Divider()
                     }
                 }.padding(.trailing,8)
-            }.id(String(p.year)+filter.rawValue).frame(height:178)
+            }.id(String(p.year)+filter.rawValue).frame(height:min(260,CGFloat(max(2,visible.count))*60))
         }
     }
     private func reveal(_ parts:[ManualPlan.File]) {

@@ -24,7 +24,7 @@ extension ImportSection {
         case .suggested:
             if rows.allSatisfy({ $0.kind == .restore }) { return "可恢复" }
             return rows.allSatisfy { $0.kind == .fresh } ? "新素材" : "可导入"
-        case .optional: return rows.allSatisfy { $0.previousDeletion != nil } ? "曾彻底删除 · 默认跳过" : "需要确认"
+        case .optional: return rows.allSatisfy { $0.previouslyDeleted } ? "曾经删除 · 默认跳过" : "需要确认"
         case .completed: return "已完成"
         case .failed: return "未能完成"
         case .pending: return "尚未完成"
@@ -40,8 +40,8 @@ extension ImportRow {
         return anchor.files.contains { $0.ext == "MOV" && $0.hash != clip.hash }
     }
     var explanation:String {
-        if let previousDeletion {
-            return "相同内容曾于 \(previousDeletion.formatted(date:.numeric,time:.shortened)) 彻底删除。默认跳过，勾选后会重新导入。\n"+detail
+        if previouslyDeleted {
+            return "相同内容曾经删除。默认跳过，勾选后会重新导入。\n"+detail
         }
         if videoConflict { return "照片相同，附带的实况视频不同。保留图库中的视频，跳过来源中的版本。" }
         if kind == .removed { return "你已在图库中删除这项素材。本次会自动跳过，如需恢复，请前往回收站。" }
@@ -54,7 +54,7 @@ extension ImportRow {
         return detail
     }
     var gridLabel:String? {
-        if previousDeletion != nil { return "曾彻底删除" }
+        if previouslyDeleted { return "曾经删除" }
         switch ImportCategory(self) {
         case .fresh: return nil
         case .restore: return "曾撤回"
@@ -185,7 +185,7 @@ struct ImportTile:View {
                     .overlay { shape.strokeBorder(.white.opacity(hover ? 0.62 : 0.1),lineWidth:hover ? 1.5 : 1) }
                     .contentShape(shape)
             }
-            .accessibilityLabel(name+"，"+(row.previousDeletion == nil ? ImportCategory(row).title : "曾彻底删除")+(destination.map { "，"+$0 } ?? ""))
+            .accessibilityLabel(name+"，"+(!row.previouslyDeleted ? ImportCategory(row).title : "曾经删除")+(destination.map { "，"+$0 } ?? ""))
             .accessibilityValue(selectable ? (selected ? "已选中" : "未选中") : "仅查看")
             .accessibilityAction(named:"查看详情") { inspect() }
             .help(name+(destination.map { " · "+$0 } ?? "")+" · "+row.explanation)

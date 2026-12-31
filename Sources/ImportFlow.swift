@@ -141,7 +141,12 @@ final class ImportFlow: ObservableObject {
         reset()
         let original = saved.source
         from = nil
-        guard let current = source(URL(fileURLWithPath:original.path,isDirectory:true),model:model) else { return }
+        let current:Source
+        if original.isApplePhotos { current = original }
+        else {
+            guard let picked = source(URL(fileURLWithPath:original.path,isDirectory:true),model:model) else { return }
+            current = picked
+        }
         let destination = model.cat.sources.first { $0.id == saved.targetID }
         if let id = saved.targetID, destination == nil || model.cat.hotSettings?.memberIDs.contains(id) != true {
             notice = "原来的存储位置已移除，请重新选择来源。"
@@ -236,25 +241,27 @@ final class ImportFlow: ObservableObject {
         guard let incoming = from else { return }
         reset()
         guard model.cat.hotSettings != nil else {
-            notice = "请先在「热存储设置」中设置保存位置。"
+            notice = "请先在「存储设置」中设置保存位置。"
             return
         }
         let only = to?.id
         let saved = resuming ? pending : nil
         let library = model.cat, cache = model.store.cache
-        // Do not resolve links, look up the disk or open files on an unknown mount
-        // until the user has explicitly agreed to read it.
-        guard allowRemote || library.canAutoInspect(incoming) else {
-            needsAccessConfirmation = true
-            return
-        }
-        let url = URL(fileURLWithPath:incoming.path,isDirectory:true).resolvingSymlinksInPath().standardizedFileURL
         var resolved = incoming
-        if url.path != incoming.path {
-            guard let canonical = source(url,model:model) else { return }
-            resolved = canonical
+        if !incoming.isApplePhotos {
+            // Do not resolve links, look up the disk or open files on an unknown mount
+            // until the user has explicitly agreed to read it.
+            guard allowRemote || library.canAutoInspect(incoming) else {
+                needsAccessConfirmation = true
+                return
+            }
+            let url = URL(fileURLWithPath:incoming.path,isDirectory:true).resolvingSymlinksInPath().standardizedFileURL
+            if url.path != incoming.path {
+                guard let canonical = source(url,model:model) else { return }
+                resolved = canonical
+            }
+            if resolved.diskUUID == nil { resolved.captureDisk() }
         }
-        if resolved.diskUUID == nil { resolved.captureDisk() }
         from = resolved
         let input = resolved
         let project = projects(model).first { $0.id == projectID }
@@ -339,7 +346,7 @@ final class ImportFlow: ObservableObject {
         let draft = draftProject
         var labels = [UUID:String]()
         for target in session.targets {
-            for row in plan.incoming[target.id] ?? [] { labels[row.id] = target.source.name }
+            for row in plan.incoming[target.id] ?? [] { labels[row.id] = target.source.displayName }
         }
         allocated = labels
         let writes = Dictionary(uniqueKeysWithValues:plan.incoming.values.flatMap { $0 }.map { ($0.id,$0) })

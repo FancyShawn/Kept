@@ -7,7 +7,6 @@ struct GallerySelectionInspector:View {
     let create:()->Void
     let preview:(Asset)->Void
 
-    private var restoring:Bool { m.section == .trash }
     private var allStarred:Bool { items.allSatisfy(\.favorite) }
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
@@ -48,31 +47,30 @@ struct GallerySelectionInspector:View {
                         }
                     }
                 }
-                if !restoring {
-                    Divider()
-                    Button { m.setFavorite(!allStarred,for:selection.ids) } label:{
-                        Label(allStarred ? "取消收藏" : "加入收藏",systemImage:allStarred ? "heart.slash" : "heart")
-                            .frame(maxWidth:.infinity)
-                    }.buttonStyle(ActionStyle())
-                    BatchProjectMenus(m:m,selection:selection,create:create)
+                Divider()
+                Button { m.setFavorite(!allStarred,for:selection.ids) } label:{
+                    Label(allStarred ? "取消收藏" : "加入收藏",systemImage:allStarred ? "heart.slash" : "heart")
+                        .frame(maxWidth:.infinity)
+                }.buttonStyle(ActionStyle())
+                BatchProjectMenus(m:m,selection:selection,create:create)
+                    .menuStyle(.borderlessButton).padding(.horizontal,13).frame(height:34)
+                    .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
+                if items.allSatisfy({ $0.kind == .photo }) {
+                    CategoryMenu(m:m,ids:selection.ids)
                         .menuStyle(.borderlessButton).padding(.horizontal,13).frame(height:34)
                         .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
-                    if items.allSatisfy({ $0.kind == .photo }) {
-                        CategoryMenu(m:m,ids:selection.ids)
-                            .menuStyle(.borderlessButton).padding(.horizontal,13).frame(height:34)
-                            .background(Color.surface,in:RoundedRectangle(cornerRadius:9))
-                    }
                 }
                 Spacer()
-                Text(restoring ? "恢复后，素材会重新出现在原来的项目和拍摄年份中。" : "移入回收站会在整个图库中隐藏所选素材。所有原件均保留，可随时恢复。")
-                    .font(.caption).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true)
-                Button { m.mark(selection.ids,restoring:restoring) } label:{
-                    Label(restoring ? "恢复 \(items.count) 项素材" : "移入回收站…",
-                          systemImage:restoring ? "arrow.uturn.backward" : "trash")
-                        .frame(maxWidth:.infinity)
-                }.buttonStyle(ActionStyle(primary:restoring,danger:!restoring))
-                    .help(restoring ? "恢复所选素材" : "移入回收站 (⌘⌫)")
-                if restoring { PurgeButton(m:m,ids:selection.ids) }
+                if items.contains(where:\.appleControlled) {
+                    Text("外部图库原件请在 Apple「照片」中删除，随后同步图库。")
+                        .font(.callout).foregroundStyle(Color.muted).fixedSize(horizontal:false,vertical:true).padding(.bottom,18)
+                } else {
+                    Text("移入回收站后可恢复，所有原件均保留。")
+                        .font(.caption).foregroundStyle(Color.muted)
+                    Button { m.mark(selection.ids,restoring:false) } label:{
+                        Label("移入回收站…",systemImage:"trash").frame(maxWidth:.infinity)
+                    }.buttonStyle(ActionStyle(danger:true)).help("移入回收站 (⌘⌫)")
+                }
             }
         }.padding(.horizontal,19).padding(.bottom,18).frame(width:281).background(Color.shelf)
             .disabled(m.busy || m.importWorking)

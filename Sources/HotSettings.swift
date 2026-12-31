@@ -29,7 +29,10 @@ extension PreviewMounts {
 
 extension Catalog {
     var hotGroup:StorageGroup? {
-        let groups = importGroups.filter { $0.tier == .hot && $0.scope == .recent }
+        let groups = importGroups.filter { $0.tier == .hot && ($0.scope == .recent || $0.scope == .all) }
+        if let id = current.hotStorage?.macID,
+           let mac = sources.first(where:{ $0.id == id && $0.managedLocation == .app }),
+           let group = groups.first(where:{ $0.id == mac.groupID }) { return group }
         return groups.first { $0.id == .local } ?? groups.first
     }
 
@@ -75,18 +78,22 @@ extension Model {
         }
     }
 
-    func saveManagedStorage(keeping:[Source],adding:[MountedDisk],recentMonths:Int,reserveBytes:Int64,years:Int) throws {
+    func saveManagedStorage(keeping:[Source],adding:[MountedDisk],recentMonths:Int,reserveBytes:Int64,years:Int,scope:Scope? = nil) throws {
         guard !demo, cat.isMainLibrary, !busy, !importWorking, [6,12].contains(recentMonths),
-              reserveBytes >= 0, (1...100).contains(years) else { throw CatalogError("请核对热存储设置，等待当前任务完成。") }
+              reserveBytes >= 0, (1...100).contains(years),
+              scope == nil || scope == .recent || scope == .all else {
+            throw CatalogError("请核对存储设置，等待当前任务完成。")
+        }
         var next = cat
-        var group = cat.hotGroup ?? StorageGroup(name:"本地热库",scope:.recent,medium:.mac)
+        var group = cat.hotGroup ?? StorageGroup(name:"原件存储",scope:.recent,medium:.mac)
+        group.scope = scope ?? group.scope
         group.years = years
         if let index = next.groups.firstIndex(where:{ $0.id == group.id }) {
             next.groups[index] = group
         } else {
             var suffix = 2
             while next.groups.contains(where:{ $0.name == group.name }) {
-                group.name = "本地热库 \(suffix)"
+                group.name = "原件存储 \(suffix)"
                 suffix += 1
             }
             next.groups.insert(group,at:0)
@@ -106,7 +113,7 @@ extension Model {
             guard cat.current.hotStorage?.diskIDs.contains(draft.id) == true,
                   let i = next.sources.firstIndex(where:{ $0.id == draft.id && $0.managedLocation == .package }),
                   let id = next.sources[i].diskUUID, volumes.insert(id).inserted else {
-                throw CatalogError("硬盘记录已变化，请重新打开热存储设置。")
+                throw CatalogError("硬盘记录已变化，请重新打开存储设置。")
             }
             // Preferences remain editable offline. A renamed mount is rebound
             // only after the same package and physical volume are verified.
@@ -134,7 +141,7 @@ extension Model {
         }
         let settings = HotSettings(macID:mac.id,diskIDs:ids,recentMonths:recentMonths,reserveBytes:reserveBytes)
         next.libraries[next.activeIndex].hotStorage = settings
-        guard next.hotSettings == settings else { throw CatalogError("热存储位置已变化，请重新选择。") }
+        guard next.hotSettings == settings else { throw CatalogError("原件位置已变化，请重新选择。") }
         try commit(next)
         expandedGroups.insert(group.id)
     }

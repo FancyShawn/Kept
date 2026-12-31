@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 
+// Legacy catalog input. New deletions never create these records.
 struct PurgeRecord:Codable {
     struct Location:Codable {
         var name:String
@@ -14,85 +15,221 @@ struct PurgeRecord:Codable {
     let date:Date
     var reimported:Date?
     var locations = [String:Location]()
-    var pending:Bool { reimported == nil && locations.values.contains { $0.checked == nil } }
+}
+
+// A single packed sequence of SHA-256 digests. No per-deletion metadata.
+struct DeletionIndex:Codable {
+    var ids = Set<String>()
+    init() {}
+    init(from decoder:Decoder) throws {
+        let data = try decoder.singleValueContainer().decode(Data.self)
+        guard data.count % 32 == 0 else { throw CatalogError("删除指纹数据不完整。") }
+        let digits = Array("0123456789abcdef".utf8)
+        for start in stride(from:0,to:data.count,by:32) {
+            var hex = [UInt8]()
+            hex.reserveCapacity(64)
+            for byte in data[start..<(start+32)] {
+                hex.append(digits[Int(byte >> 4)])
+                hex.append(digits[Int(byte & 15)])
+            }
+            ids.insert(String(decoding:hex,as:UTF8.self))
+        }
+    }
+    func encode(to encoder:Encoder) throws {
+        var data = Data(capacity:ids.count*32)
+        for id in ids.sorted() {
+            guard id.utf8.count == 64 else { throw CatalogError("删除指纹长度无效。") }
+            var high:UInt8?
+            for digit in id.utf8 {
+                let value:UInt8
+                switch digit {
+                case 48...57: value = digit-48
+                case 97...102: value = digit-87
+                case 65...70: value = digit-55
+                default: throw CatalogError("删除指纹无效。")
+                }
+                if let previous = high { data.append(previous << 4 | value); high = nil }
+                else { high = value }
+            }
+        }
+        var container = encoder.singleValueContainer()
+        try container.encode(data)
+    }
+}
+
+struct CleanupItem:Codable {
+    struct Location:Codable {
+        var name:String
+        var paths:[String]
+        var apple:Bool
+        var uncertain:Bool = false
+        var missing:Bool = false
+    }
+    var name:String
+    var locations = [String:Location]()
 }
 
 extension AssetLibrary {
-    mutating func recordReimports(_ rows:[ImportRow]) {
-        guard purgeHistory != nil else { return }
-        let date = Date()
-        for row in rows where row.previousDeletion != nil {
-            for part in row.incoming.files where purgeHistory?[part.hash] != nil {
-                purgeHistory?[part.hash]?.reimported = date
-                removedSamples?.remove(part.hash)
+    mutating func migrateDeletions(demo:Bool) {
+        for (id,record) in purgeHistory ?? [:] where record.reimported == nil {
+            rememberDeletion(id,motion:record.motion,demo:demo)
+            var item = CleanupItem(name:record.name)
+            for (key,location) in record.locations where location.checked == nil && !location.paths.isEmpty {
+                let apple = sources.contains { $0.id == key && $0.isApplePhotos }
+                item.locations[key] = .init(name:location.name,paths:location.paths,apple:apple)
+            }
+            if !item.locations.isEmpty {
+                if pendingCleanup == nil { pendingCleanup = [:] }
+                pendingCleanup?[id] = item
             }
         }
-    }
-    var suppressedIDs:Set<String> {
-        Set((purgeHistory ?? [:]).compactMap { $0.value.reimported == nil ? $0.key : nil })
-    }
-    var suppressedPreviews:Set<String> {
-        var keys = suppressedIDs
-        for record in (purgeHistory ?? [:]).values where record.reimported == nil {
-            if let motion = record.motion { keys.insert(motion) }
+        purgeHistory = nil
+        let hidden = suppressedIDs
+        for i in sources.indices where sources[i].isApplePhotos {
+            sources[i].compactAppleMatches(hidden)
         }
-        return keys
     }
 
-    // A listing can suggest a path, never prove that a remote file was
-    // removed. Preserve the last known paths across missing/offline scans.
-    mutating func refreshPurgeLocations(_ inputs:[Source],only ids:Set<String>? = nil) {
-        guard var records = purgeHistory, !records.isEmpty else { return }
-        let keys = ids ?? suppressedIDs
-        guard !keys.isEmpty else { return }
-        var names = [InventoryIndex.Key:[String]](), hashes = [String:[String]]()
-        for id in keys {
-            guard let record = records[id], record.reimported == nil else { continue }
-            names[.init(name:record.name.lowercased(),size:record.size),default:[]].append(id)
-            hashes[id,default:[]].append(id)
-            if let motion = record.motion { hashes[motion,default:[]].append(id) }
+    mutating func rememberDeletion(_ id:String,motion:String?,demo:Bool) {
+        if demo {
+            if removedSamples == nil { removedSamples = [] }
+            removedSamples?.insert(id)
+        } else {
+            if deletedHashes == nil { deletedHashes = DeletionIndex() }
+            deletedHashes?.ids.insert(id)
+            if let motion { deletedHashes?.ids.insert(motion) }
         }
-        for source in inputs where !source.isManagedOriginals {
-            var found = [String:Set<String>]()
-            var dates = [String:Date]()
-            func add(_ id:String,_ path:String,_ date:Date) {
-                found[id,default:[]].insert(path)
-                dates[id] = max(date,dates[id] ?? .distantPast)
+    }
+
+    mutating func recordReimports(_ rows:[ImportRow]) {
+        for row in rows where row.previouslyDeleted {
+            for part in row.incoming.files {
+                deletedHashes?.ids.remove(part.hash)
+                removedSamples?.remove(part.hash)
+                pendingCleanup?[part.hash] = nil
             }
+        }
+        if deletedHashes?.ids.isEmpty == true { deletedHashes = nil }
+        if pendingCleanup?.isEmpty == true { pendingCleanup = nil }
+    }
+
+    var suppressedIDs:Set<String> { deletedHashes?.ids ?? removedSamples ?? [] }
+    var suppressedPreviews:Set<String> { suppressedIDs }
+
+    mutating func resolveCleanup(_ sourceID:String,for id:String) {
+        pendingCleanup?[id]?.locations[sourceID] = nil
+        if pendingCleanup?[id]?.locations.isEmpty == true { pendingCleanup?[id] = nil }
+        if pendingCleanup?.isEmpty == true { pendingCleanup = nil }
+    }
+
+    // Create tasks only from positive evidence at purge time. A later scan
+    // can update an open location, never recreate a dismissed reminder.
+    func cleanupItems(_ items:[Asset]) -> [String:CleanupItem] {
+        var records = [String:CleanupItem]()
+        var names = [InventoryIndex.Key:Set<String>](), hashes = [String:Set<String>]()
+        for item in items {
+            records[item.id] = CleanupItem(name:item.name)
+            for file in item.files where file.ext != "XMP" {
+                names[.init(name:file.name.lowercased(),size:file.size),default:[]].insert(item.id)
+                hashes[file.hash,default:[]].insert(item.id)
+            }
+        }
+        for source in sources where !source.isManagedOriginals {
+            var found = [String:Set<String>]()
+            var verified = Set<String>()
             for copy in source.copies {
-                if keys.contains(copy.id) {
-                    for file in copy.files { add(copy.id,file.file,source.scanned) }
-                } else {
-                    for file in copy.files {
-                        for id in hashes[file.hash] ?? [] { add(id,file.file,source.scanned) }
-                    }
+                let matches = Set(copy.files.flatMap { hashes[$0.hash] ?? [] })
+                for id in matches {
+                    found[id,default:[]].formUnion(copy.files.map { source.isApplePhotos ? $0.name : $0.file })
+                    verified.insert(id)
                 }
             }
             func check(_ inventory:Inventory) {
                 for entry in inventory.files {
                     let key = InventoryIndex.Key(name:(entry.path as NSString).lastPathComponent.lowercased(),size:entry.size)
                     let matches = entry.sha256.map { hashes[$0.lowercased()] ?? [] } ?? names[key] ?? []
-                    for id in matches { add(id,entry.path,inventory.date) }
+                    for id in matches {
+                        found[id,default:[]].insert(entry.path)
+                        if entry.sha256 != nil { verified.insert(id) }
+                    }
                 }
             }
             if let listing = source.inventory { check(listing) }
             for run in source.annualChecks?.values ?? [:].values {
                 if let receipt = run.currentReceipt { check(receipt) }
             }
-            let medium = source.medium ?? groups.first(where:{ $0.id == source.groupID })?.medium
-            let remote = source.remote || medium == .network || medium == .cloud || medium == .phone
-            for id in keys {
-                guard let record = records[id], record.reimported == nil else { continue }
-                let previous = record.locations[source.id]
-                guard remote || found[id] != nil || previous != nil else { continue }
-                let paths = (found[id] ?? []).sorted()
-                var checked = previous?.checked
-                if let observed = dates[id], observed > (checked ?? .distantPast) { checked = nil }
-                records[id]?.locations[source.id] = .init(name:source.name,
-                    paths:paths.isEmpty ? previous?.paths ?? [] : paths,checked:checked)
+            for (id,paths) in found {
+                records[id]?.locations[source.id] = .init(name:source.name,paths:paths.sorted(),
+                    apple:source.isApplePhotos,uncertain:!verified.contains(id))
             }
         }
-        purgeHistory = records
+        return records.filter { !$0.value.locations.isEmpty }
+    }
+
+    mutating func refreshPurgeLocations(_ inputs:[Source]) {
+        guard var records = pendingCleanup else { return }
+        for source in inputs where !source.isManagedOriginals {
+            let ids = Set(records.compactMap { $0.value.locations[source.id] == nil ? nil : $0.key })
+            guard !ids.isEmpty else { continue }
+            var paths = [String:Set<String>]()
+            for copy in source.copies where ids.contains(copy.id) {
+                paths[copy.id,default:[]].formUnion(copy.files.map { source.isApplePhotos ? $0.name : $0.file })
+            }
+            // Only a successful refresh of the same Photos library is
+            // authoritative. A backup listing can only report a missing copy.
+            let listings = [source.inventory].compactMap { $0 } + (source.annualChecks ?? [:]).values.compactMap(\.currentReceipt)
+            var listed = Set<String>()
+            for listing in listings {
+                for entry in listing.files {
+                    if let hash = entry.sha256?.lowercased(), ids.contains(hash) {
+                        paths[hash,default:[]].insert(entry.path)
+                    } else if entry.sha256 == nil { listed.insert(entry.path) }
+                }
+            }
+            for id in ids {
+                guard var location = records[id]?.locations[source.id] else { continue }
+                location.name = source.name
+                if let hits = paths[id] {
+                    location.paths = hits.sorted()
+                    location.uncertain = false
+                    location.missing = false
+                } else if source.isApplePhotos {
+                    records[id]?.locations[source.id] = nil
+                    if records[id]?.locations.isEmpty == true { records[id] = nil }
+                    continue
+                } else if source.connected || !listings.isEmpty {
+                    location.missing = listed.isDisjoint(with:location.paths)
+                }
+                records[id]?.locations[source.id] = location
+            }
+        }
+        pendingCleanup = records.isEmpty ? nil : records
+    }
+
+    mutating func forgetMetadata(_ gone:Set<String>) {
+        guard !gone.isEmpty else { return }
+        favorites.subtract(gone)
+        ignoredCleanup = ignoredCleanup?.compactMapValues { ids in
+            let kept = ids.subtracting(gone)
+            return kept.isEmpty ? nil : kept
+        }
+        unstarredApplePhotos?.subtract(gone)
+        phoneHistory.subtract(gone)
+        for id in gone {
+            deleted[id] = nil
+            releasedMedia[id] = nil
+            originInfo[id] = nil
+            imageCategories?[id] = nil
+            yearOverrides?[id] = nil
+            migratedPhotoDays?[id] = nil
+            projectEdits?[id] = nil
+        }
+        mediaProjects = mediaProjects?.map { project in
+            var cleaned = project
+            cleaned.members.subtract(gone)
+            cleaned.excluded.subtract(gone)
+            return cleaned
+        }
     }
 }
 
@@ -109,7 +246,8 @@ struct TrashPlan:Identifiable {
     let catalog:Catalog
     let requested:Set<String>
     let ids:Set<String>
-    let retained:Set<String>
+    let pending:[String:CleanupItem]
+    var retained:Set<String> { Set(pending.keys) }
     let items:[Asset]
     let targets:[Target]
     let favorites:Int
@@ -125,13 +263,12 @@ struct TrashPlan:Identifiable {
         try value.validate()
         let items = value.assets().filter { selection.contains($0.id) }
         guard items.count == selection.count else { throw CatalogError("回收站内容已变化，请重新选择。") }
-        var accepted = Set<String>(), others = Set<String>()
+        var accepted = Set<String>()
         var bySource = [String:[Component]]()
         for item in items {
             let copies = item.locations.filter { value.demo ? !$0.source.remote : $0.source.isManagedOriginals }
-            guard !item.locations.isEmpty, value.demo || copies.isEmpty || !item.conflict else { continue }
+            guard !item.appleControlled, !item.locations.isEmpty, value.demo || copies.isEmpty || !item.conflict else { continue }
             accepted.insert(item.id)
-            if copies.count < item.locations.count { others.insert(item.id) }
             for location in copies {
                 bySource[location.source.id,default:[]] += location.copy.files
             }
@@ -154,7 +291,10 @@ struct TrashPlan:Identifiable {
         requested = selection
         ids = accepted
         self.items = items.filter { accepted.contains($0.id) }
-        retained = others
+        var remainder = value.current
+        let removing = Set(targets.map(\.id))
+        remainder.sources.removeAll { removing.contains($0.id) }
+        pending = remainder.cleanupItems(self.items)
         favorites = items.filter { accepted.contains($0.id) && $0.favorite }.count
     }
 
@@ -179,64 +319,24 @@ struct TrashPlan:Identifiable {
                     return updated.files.isEmpty ? nil : updated
                 }
             }
+            source.compactAppleMatches(ids)
             source.previousCopies?.removeAll { ids.contains($0.id) }
             library.sources[i] = source
         }
-        let gone = ids
-        let date = Date()
-        if library.purgeHistory == nil { library.purgeHistory = [:] }
         for item in items {
-            let main = item.files[0]
-            library.purgeHistory?[item.id] = PurgeRecord(name:main.name,size:main.size,year:item.year,
-                motion:item.kind == .live ? item.motionHash : nil,date:date)
+            library.rememberDeletion(item.id,motion:item.kind == .live ? item.motionHash : nil,demo:demo)
         }
-        library.refreshPurgeLocations(library.sources,only:gone)
-        if demo { library.removedSamples = (library.removedSamples ?? []).union(gone) }
-        library.favorites.subtract(gone)
-        library.unstarredApplePhotos?.subtract(gone)
-        library.phoneHistory.subtract(gone)
-        for id in gone {
-            library.deleted[id] = nil
-            library.releasedMedia[id] = nil
-            library.originInfo[id] = nil
-            library.imageCategories?[id] = nil
-            library.yearOverrides?[id] = nil
-            library.projectEdits?[id] = nil
+        if !pending.isEmpty {
+            library.pendingCleanup = (library.pendingCleanup ?? [:]).merging(pending) { _,new in new }
         }
-        library.mediaProjects = library.mediaProjects?.map { project in
-            var cleaned = project
-            cleaned.members.subtract(gone)
-            cleaned.excluded.subtract(gone)
-            return cleaned
-        }
+        library.forgetMetadata(ids)
         next.libraries[next.activeIndex] = library
         try next.validate()
         return next
     }
 
     func cleanPreviews(in cache:URL,after next:Catalog) -> Bool {
-        guard !demo, PreviewMounts().localWorkDirectory(cache.path) else { return false }
-        var unused = Set(items.flatMap { $0.files.map(\.hash) })
-        for lib in next.libraries {
-            var sources = lib.sources
-            if let prior = lib.lastWithdrawal { sources.append(prior.source) }
-            for source in sources {
-                for copy in source.copies + (source.previousCopies ?? []) {
-                    if lib.id == catalog.current.id && ids.contains(copy.id) { continue }
-                    unused.subtract(copy.files.map(\.hash))
-                }
-            }
-        }
-        let fd = open(cache.path,O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var complete = true
-        for hash in unused where hash.count == 64 && hash.allSatisfy(\.isHexDigit) {
-            for ext in [".jpg",".mp4"] {
-                if unlinkat(fd,hash+ext,0) != 0 && errno != ENOENT { complete = false }
-            }
-        }
-        return complete
+        next.cleanUnusedPreviews(Set(items.flatMap { $0.files.map(\.hash) }),in:cache)
     }
 
     // Verify every selected file before moving even the first one. Do not
@@ -298,13 +398,42 @@ struct TrashPlan:Identifiable {
     }
 }
 
+extension Catalog {
+    func cleanUnusedPreviews(_ candidates:Set<String>,in cache:URL) -> Bool {
+        guard !candidates.isEmpty, !demo, PreviewMounts().localWorkDirectory(cache.path) else { return candidates.isEmpty }
+        var unused = candidates
+        var pending = Set<String>()
+        for lib in libraries {
+            if let tasks = lib.pendingCleanup { pending.formUnion(tasks.keys) }
+            let hidden = lib.suppressedIDs
+            var sources = lib.sources
+            if let prior = lib.lastWithdrawal { sources.append(prior.source) }
+            for source in sources {
+                for copy in source.copies + (source.previousCopies ?? []) {
+                    if !source.isManagedOriginals && hidden.contains(copy.id) { continue }
+                    unused.subtract(copy.files.map(\.hash))
+                }
+            }
+        }
+        let fd = open(cache.path,O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var complete = true
+        for hash in unused where hash.count == 64 && hash.allSatisfy(\.isHexDigit) {
+            for ext in [".jpg",".mp4"] where ext != ".jpg" || !pending.contains(hash) {
+                if unlinkat(fd,hash+ext,0) != 0 && errno != ENOENT { complete = false }
+            }
+        }
+        return complete
+    }
+}
+
 extension Model {
-    func checkPurgeLocation(_ source:String,for hash:String) {
+    func resolveCleanup(_ source:String,for hash:String) {
         guard section == .trash, !busy, !importWorking,
-              let record = cat.current.purgeHistory?[hash], record.reimported == nil,
-              let location = record.locations[source] else { return }
+              cat.current.pendingCleanup?[hash]?.locations[source] != nil else { return }
         var next = cat
-        next.libraries[next.activeIndex].purgeHistory?[hash]?.locations[source]?.checked = location.checked == nil ? Date() : nil
+        next.libraries[next.activeIndex].resolveCleanup(source,for:hash)
         perform { try commit(next) }
     }
     func reviewTrash(_ ids:Set<String>) {
@@ -356,8 +485,9 @@ extension Model {
                 await MainActor.run {
                     purging = false
                     progress = ""
-                    let summary = plan.count == 0 ? "已清理本机预览，其他位置的文件已保留" : "已删除 \(plan.count) 个原件文件，共 \(sizeText(plan.bytes))"
-                    note(cleaned && indexClean ? summary : "删除已记录，部分本机缓存未能清理")
+                    var summary = plan.count == 0 ? "已从在册移除，其他位置的文件已保留" : "已删除 \(plan.count) 个原件文件，共 \(sizeText(plan.bytes))"
+                    if !plan.pending.isEmpty { summary += "，\(plan.pending.count) 项待清理" }
+                    note(cleaned && indexClean ? summary : "已删除，部分本机缓存未能清理")
                 }
             } catch {
                 await MainActor.run {

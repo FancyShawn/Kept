@@ -122,7 +122,7 @@ struct ProjectIndex {
 }
 
 extension Asset {
-    mutating func resolveDate(manual:Int?) {
+    mutating func resolveDate(manual:Int?,migrated:String? = nil) {
         let copies = locations.map(\.copy)
         let known = copies.filter { Int($0.day.prefix(4)) != nil }
         func rank(_ c:CopyInfo) -> Int {
@@ -133,6 +133,11 @@ extension Asset {
         if let best = known.max(by:{ rank($0) < rank($1) }) ?? copies.first {
             day = best.day
             dateEvidence = best.dateEvidence ?? (sample ? "演示日期" : "旧索引，重扫可更新日期依据")
+        }
+        if let migrated {
+            day = migrated
+            dateEvidence = "Apple 照片"
+            if manual == nil { return }
         }
         if let manual {
             if Int(day.prefix(4)) != manual { day = String(manual) }

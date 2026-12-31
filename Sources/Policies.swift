@@ -14,7 +14,7 @@ enum Medium: String, Codable, CaseIterable {
     case mac = "Mac", disk = "移动硬盘", network = "NAS", cloud = "云盘", phone = "手机备份", folder = "文件夹"
     var icon:String {
         switch self {
-        case .mac: return "laptopcomputer"
+        case .mac: return "display"
         case .disk: return "externaldrive"
         case .network: return "externaldrive.connected.to.line.below"
         case .cloud: return "cloud"
@@ -25,6 +25,16 @@ enum Medium: String, Codable, CaseIterable {
 }
 enum Tier: String, Codable, CaseIterable {
     case hot = "热数据", disaster = "容灾", cold = "冷备", other = "自定义"
+}
+// Legacy tier names stay readable. Each group ID now identifies one backup,
+// independently of the tier and the number of locations it spans.
+enum BackupLayer: String, CaseIterable, Identifiable {
+    case backup = "备份层", cold = "冷备层"
+    var id:Self { self }
+    var tier:Tier { self == .backup ? .disaster : .cold }
+    func draft(_ medium:Medium) -> StorageGroup {
+        StorageGroup(name:self == .backup ? "备份" : "另一份备份",tier:tier,scope:.all,requireXMP:true,medium:medium)
+    }
 }
 enum Scope: String, Codable, CaseIterable {
     case all = "全量", recent = "近年全量", phone = "手机图库", tagged = "指定来源", optional = "仅收录"
@@ -38,6 +48,8 @@ struct StorageGroup: Codable, Identifiable, Equatable {
     var origins = ""
     var requireXMP = true
     var medium = Medium.folder
+    var isHotWindow:Bool { tier == .hot && scope == .recent }
+    var isFullArchive:Bool { (tier == .cold || tier == .disaster) && scope == .all && requireXMP }
     var tags: [String] {
         origins.components(separatedBy:CharacterSet(charactersIn:"、,，")).map {
             $0.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -53,6 +65,7 @@ struct StorageGroup: Codable, Identifiable, Equatable {
         }
     }
     func applies(_ asset:Asset,_ now:Int) -> Bool {
+        if tier == .hot, medium == .mac, asset.appleControlled { return false }
         switch scope {
         case .all: return true
         case .recent: return asset.year == 0 || asset.dateDisputed || asset.year > now - years || asset.retainedBy != nil
@@ -62,7 +75,7 @@ struct StorageGroup: Codable, Identifiable, Equatable {
         }
     }
     static var defaults: [Self] {
-        [Self(id:.local,name:"本地热库",tier:.hot,scope:.recent,medium:.mac)]
+        [Self(id:.local,name:"原件",tier:.hot,scope:.recent,medium:.mac)]
     }
     // Only old snapshots and the example catalog use fixed backup IDs.
     static func legacyBackups(for kind:LibraryKind) -> [Self] {
@@ -112,32 +125,27 @@ extension Asset {
     }
     func needsBackup(_ now:Int) -> Bool { !gaps(now).isEmpty }
     func expired(_ now:Int) -> Bool {
-        year > 0 && !dateDisputed && groups.contains { $0.scope == .recent && year <= now - $0.years }
+        year > 0 && !dateDisputed && !appleControlled && groups.contains { $0.isHotWindow && year <= now - $0.years }
     }
-    // Releasing a working copy requires separate full archives. A second
-    // directory on the same registered device is not a second backup.
+    // Each backup can supply this item from any one location with every part.
+    // More than one complete copy inside one backup still counts only once.
     func hasSeparateArchives() -> Bool {
-        func copies(_ tier:Tier) -> [Source] {
-            locations.compactMap { loc in
-                guard let group = groups.first(where:{ $0.id == loc.source.groupID }),
-                      group.scope == .all, group.tier == tier, group.requireXMP,
-                      loc.source.medium != .phone, loc.source.connected,
-                      !releasedIDs.contains(loc.source.id), completeCopy(loc,in:group) else { return nil }
-                return loc.source
+        guard !independentArchives.isEmpty else { return false }
+        let copies = locations.compactMap { loc -> Source? in
+            guard let group = groups.first(where:{ $0.id == loc.source.groupID }),
+                  group.isFullArchive, loc.source.medium != .phone, loc.source.connected,
+                  !releasedIDs.contains(loc.source.id), completeCopy(loc,in:group) else { return nil }
+            return loc.source
+        }
+        return copies.enumerated().contains { i,a in
+            guard let peers = independentArchives[a.groupID] else { return false }
+            return copies.prefix(i).contains { b in
+                peers.contains(b.groupID) && !a.sharesBackupStorage(with:b)
             }
         }
-        let cold = copies(.cold), offsite = copies(.disaster)
-        return cold.contains { first in offsite.contains { second in
-            if let id = first.deviceID, second.deviceID == id { return false }
-            if let disk = first.diskUUID, second.diskUUID == disk { return false }
-            if sample { return true }
-            if let a = first.deviceID, let b = second.deviceID { return a != b }
-            if let a = first.diskUUID, let b = second.diskUUID { return a != b }
-            return first.medium == .network && second.medium == .cloud
-        } }
     }
     func releaseLocations(_ now:Int) -> [Location] {
-        guard deleted == nil, !conflict, !dateDisputed, year > 0, retainedBy == nil, !needsBackup(now),
+        guard deleted == nil, !conflict, expired(now), retainedBy == nil, !needsBackup(now),
               groups.filter({ $0.applies(self,now) }).allSatisfy({ group in
                   locations.contains { loc in
                       loc.source.groupID == group.id && loc.source.connected && !releasedIDs.contains(loc.source.id) && completeCopy(loc,in:group)
@@ -145,7 +153,7 @@ extension Asset {
               }),
               hasSeparateArchives() else { return [] }
         let expiredIDs = Set(groups.filter {
-            $0.scope == .recent && !$0.applies(self,now) && status($0.id) == .full
+            $0.isHotWindow && !$0.applies(self,now) && status($0.id) == .full
         }.map(\.id))
         return locations.filter { $0.source.connected && $0.source.verifiedIndex && expiredIDs.contains($0.source.groupID) && !releasedIDs.contains($0.source.id) }
     }
@@ -172,23 +180,108 @@ extension Asset {
 }
 
 extension Catalog {
+    func backupLayer(_ group:StorageGroup) -> BackupLayer? {
+        if let mac = current.hotStorage?.macID, sources.contains(where:{ $0.id == mac && $0.groupID == group.id }) { return nil }
+        return BackupLayer.allCases.first { $0.tier == group.tier }
+    }
+    func backupGroup(_ layer:BackupLayer) -> StorageGroup? {
+        let matches = groups.filter { backupLayer($0) == layer }
+        let used = Set(sources.map(\.groupID))
+        return matches.first { used.contains($0.id) } ?? matches.first
+    }
+    // Unbound rules stay available for reconnecting and undo, but have no coverage target.
+    var activeStorageGroups:[StorageGroup] {
+        guard !demo, isMainLibrary, photoLibrary else { return groups }
+        let used = Set(sources.map(\.groupID))
+        return groups.filter { used.contains($0.id) || backupLayer($0) == nil }
+    }
+    var backupGroups:[StorageGroup] {
+        let used = Set(sources.map(\.groupID))
+        return groups.filter { used.contains($0.id) && backupLayer($0) != nil }
+    }
+
+    // Device edits can be made from another library. Compare the main album's
+    // actual locations, including volumes registered via their enclosing root.
+    private var backupBindings:[Source] {
+        var album = self
+        album.activeIndex = 0
+        let ids = Set(album.backupGroups.map(\.id))
+        return album.sources.compactMap { source in
+            guard ids.contains(source.groupID) else { return nil }
+            var resolved = source
+            if let device = album.enclosingDevice(source) {
+                resolved.deviceID = device.id
+                resolved.diskUUID = source.diskUUID ?? device.volumeID
+            }
+            return resolved
+        }
+    }
+
+    // Check the whole backup before considering any individual item for
+    // release. Older catalogs can contain the same disk in both backups.
+    // Compute once for the catalog, without contacting a disk or cloud.
+    var independentArchives:[GroupID:Set<GroupID>] {
+        let archives = backupGroups.filter(\.isFullArchive)
+        guard isMainLibrary, archives.count >= 2 else { return [:] }
+        let members = Dictionary(grouping:backupBindings,by:\.groupID)
+        func independent(_ a:Source,_ b:Source) -> Bool {
+            guard !a.sharesBackupStorage(with:b) else { return false }
+            if demo { return true }
+            if let first = a.deviceID, let second = b.deviceID { return first != second }
+            if let first = a.diskUUID, let second = b.diskUUID, !first.isEmpty, !second.isEmpty {
+                return first.lowercased() != second.lowercased()
+            }
+            return Set([a.medium,b.medium]) == [.network,.cloud]
+        }
+        var peers = [GroupID:Set<GroupID>]()
+        for (i,a) in archives.enumerated() {
+            guard let first = members[a.id] else { continue }
+            for b in archives.prefix(i) {
+                guard let second = members[b.id],
+                      first.allSatisfy({ x in second.allSatisfy { independent(x,$0) } }) else { continue }
+                peers[a.id,default:[]].insert(b.id)
+                peers[b.id,default:[]].insert(a.id)
+            }
+        }
+        return peers
+    }
+
+    func validateBackupChanges(from previous:Catalog) throws {
+        guard !demo, workspaceID == previous.workspaceID, mainLibrary.id == previous.mainLibrary.id else { return }
+        let bindings = backupBindings
+        guard bindings.count > 1 else { return }
+        let old = Dictionary(uniqueKeysWithValues:previous.backupBindings.map { ($0.id,$0) })
+        for (i,a) in bindings.enumerated() {
+            for b in bindings.prefix(i) where a.sharesBackupStorage(with:b) {
+                // Keep an existing overlap readable and removable. Moving one
+                // of its locations into a different backup is a new conflict.
+                guard let priorA = old[a.id], let priorB = old[b.id],
+                      priorA.groupID == a.groupID, priorB.groupID == b.groupID,
+                      priorA.sharesBackupStorage(with:priorB) else {
+                    throw CatalogError("「\(b.name)」和「\(a.name)」使用了同一存储位置或账号。请选择另一块硬盘、NAS 或云盘。")
+                }
+            }
+        }
+    }
     // A registered target is enough, including offline NAS and cloud accounts without a mount.
-    var hasBackupTarget:Bool { photoLibrary && sources.contains(where:\.remote) }
+    var hasBackupTarget:Bool {
+        photoLibrary && sources.contains { $0.remote || group($0.groupID).flatMap(backupLayer) != nil }
+    }
     var localStorageOnly:Bool {
-        photoLibrary && !groups.contains { [.network,.cloud,.phone].contains($0.medium) || $0.tier == .cold || $0.tier == .disaster }
+        photoLibrary && !activeStorageGroups.contains { [.network,.cloud,.phone].contains($0.medium) || $0.tier == .cold || $0.tier == .disaster }
             && !sources.contains(where:\.remote)
     }
     var firstGroup: StorageGroup { groups.first ?? StorageGroup.defaults[0] }
     func group(_ id:GroupID) -> StorageGroup? { groups.first { $0.id == id } }
     var windowSummary:String {
-        let windows = groups.filter { $0.scope == .recent }
-        let archives = groups.filter { $0.scope == .all }
-        if windows.isEmpty { return "没有配置按自然年保留的存储组。" }
-        let limits = windows.map { "\($0.name)保留近 \($0.years) 个自然年" }.joined(separator:"，")
-        if ![Tier.cold,.disaster].allSatisfy({ tier in archives.contains { $0.tier == tier && $0.requireXMP } }) {
-            return limits+"。需配置含附件的全量冷备和独立容灾组，才能估算释放空间。"
+        let groups = activeStorageGroups
+        let windows = groups.filter(\.isHotWindow)
+        if windows.isEmpty { return "原件不按年份移除。" }
+        let limits = windows.map { "原件保留近 \($0.years) 个自然年" }.joined(separator:"，")
+        if independentArchives.isEmpty {
+            return limits+"。需要两份互相独立的完整备份，才能估算可释放空间。"
         }
-        return limits+"。过期后需满足 " + archives.map(\.name).joined(separator:"、") + " 及其他适用规则。"
+        return limits+"。更早的原件和附件需在两份独立备份中完成校验。"
     }
     func validatePolicies() throws {
         guard !groups.isEmpty, Set(groups.map(\.id)).count == groups.count,
@@ -206,9 +299,10 @@ extension Catalog {
         }
     }
     mutating func rememberPhone() {
+        let hidden = current.suppressedIDs
         let phoneGroups = Set(groups.filter { $0.scope == .phone }.map(\.id))
         for source in sources where phoneGroups.contains(source.groupID) || source.viaPhone == true {
-            for copy in source.copies { phoneHistory.insert(copy.id) }
+            for copy in source.copies where !hidden.contains(copy.id) { phoneHistory.insert(copy.id) }
         }
     }
     mutating func rememberImport(from input:Source,rows:[ImportRow],completed:Set<UUID>) {
@@ -246,7 +340,7 @@ enum BackupGap: String {
     case missing = "待补齐", unknown = "待核对", listed = "清单匹配"
 
     init?(_ asset:Asset, in group:StorageGroup, year:Int) {
-        guard asset.deleted == nil, group.applies(asset,year) else { return nil }
+        guard asset.deleted == nil, asset.groups.contains(where:{ $0.id == group.id }), group.applies(asset,year) else { return nil }
         self.init(asset.status(group.id))
     }
 
@@ -263,16 +357,20 @@ enum BackupGap: String {
 struct GroupCoverage {
     private(set) var total = 0
     private(set) var missing = 0
+    private(set) var absent = 0
     private(set) var unknown = 0
     private(set) var listed = 0
     var complete:Int { total - missing - unknown - listed }
     var verifiedPercent:Int? { total == 0 || (unknown + listed == total) ? nil : complete * 100 / total }
 
     init(_ group:StorageGroup, assets:[Asset], year:Int) {
-        for asset in assets where asset.deleted == nil && group.applies(asset,year) {
+        for asset in assets where asset.deleted == nil && asset.groups.contains(where:{ $0.id == group.id }) && group.applies(asset,year) {
             total += 1
-            switch BackupGap(asset.status(group.id)) {
-            case .missing: missing += 1
+            let status = asset.status(group.id)
+            switch BackupGap(status) {
+            case .missing:
+                missing += 1
+                if status == .absent { absent += 1 }
             case .unknown: unknown += 1
             case .listed: listed += 1
             case nil: break

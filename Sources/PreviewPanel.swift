@@ -80,9 +80,11 @@ struct PreviewPanel:View {
                     }.keyboardShortcut("f",modifiers:[])
                         .help(a.favorite ? "取消收藏 (F)" : "加入收藏 (F)")
                         .accessibilityLabel(a.favorite ? "取消收藏" : "加入收藏")
-                    Button { pendingDeletion = m.selected } label:{ icon("trash") }
-                        .keyboardShortcut("\u{7f}",modifiers:.command)
-                        .help("将当前素材移入回收站 (⌘⌫)").accessibilityLabel("移入回收站")
+                    if !a.appleControlled {
+                        Button { pendingDeletion = m.selected } label:{ icon("trash") }
+                            .keyboardShortcut("\u{7f}",modifiers:.command)
+                            .help("将当前素材移入回收站 (⌘⌫)").accessibilityLabel("移入回收站")
+                    }
                 }.padding(.horizontal,4).background(Color.surface,in:Capsule())
                     .disabled(m.busy || m.importWorking)
             } else {
@@ -106,7 +108,8 @@ struct PreviewPanel:View {
             Image(systemName:"trash").foregroundStyle(Color.warn)
             VStack(alignment:.leading,spacing:3) {
                 Text("将「\(a.name)」移入回收站？").fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                Text("在整个图库中隐藏这一项，保留所有原件。可从回收站恢复。")
+                Text(a.onlyKnownCopy ? "未核实有第二份完整副本。移入回收站会保留原件，可恢复。" :
+                    "在整个图库中隐藏这一项，保留所有原件。可从回收站恢复。")
                     .font(.caption).foregroundStyle(Color.muted)
             }
             Spacer()

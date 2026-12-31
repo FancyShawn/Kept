@@ -22,7 +22,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let root = preview ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : Storage.applicationRoot(in:support)
             let storage = try Storage(root:root)
             let demoChosen = (UserDefaults.standard.object(forKey:"personal") as? Bool) == false
-            model = try Model(storage,sample:preview || demoChosen)
+            let cleanupDemo = CommandLine.arguments.contains("--cleanup-demo")
+            model = try Model(storage,sample:preview || cleanupDemo || demoChosen)
+            if cleanupDemo {
+                model.go(.smart)
+                model.smartPage = .cleanup
+            }
             if CommandLine.arguments.contains("--import-center") { model.importing = true }
             if CommandLine.arguments.contains("--storage") { model.managing = true }
             if preview && CommandLine.arguments.contains("--expanded") {

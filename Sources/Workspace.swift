@@ -12,6 +12,7 @@ struct AssetLibrary:Identifiable,Codable {
     var sources = [Source]()
     var favorites = Set<String>()
     var unstarredApplePhotos:Set<String>?
+    var migratedPhotoDays:[String:String]?
     var deleted = [String: Date]()
     var groups = StorageGroup.defaults
     var originInfo = [String:OriginInfo]()
@@ -25,7 +26,12 @@ struct AssetLibrary:Identifiable,Codable {
     var yearOverrides:[String:Int]?
     var imageCategories:[String:ImageCategory]?
     var removedSamples:Set<String>?
-    // One text receipt per primary content ID, including after re-import.
+    var cleanupDemoSeeded:Bool?
+    // Keys are cleanup topics. Values are asset IDs, never OCR text or paths.
+    var ignoredCleanup:[String:Set<String>]?
+    var deletedHashes:DeletionIndex?
+    var pendingCleanup:[String:CleanupItem]?
+    // Read once when opening a catalog written before compact deletion IDs.
     var purgeHistory:[String:PurgeRecord]?
     var hotStorage:HotSettings?
 
@@ -212,6 +218,7 @@ extension Catalog {
             }
             if changed { value.libraries[i].revision += 1 }
         }
+        try value.validateBackupChanges(from:self)
         try value.validate()
         self = value
     }
@@ -251,6 +258,7 @@ extension Catalog {
                 value.libraries[x].sources[y].connected = false
             }
         }
+        try value.validateBackupChanges(from:self)
         try value.validate()
         self = value
     }

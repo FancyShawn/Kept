@@ -53,11 +53,11 @@ struct WorkspaceCenter:View {
                         VStack(spacing:0) {
                             ForEach(managed) { source in
                                 HStack(spacing:15) {
-                                    Image(systemName:(source.medium ?? .mac).icon).font(.system(size:19)).foregroundStyle(Color.accentInk)
+                                    Image(systemName:source.symbol).font(.system(size:19)).foregroundStyle(Color.accentInk)
                                         .frame(width:39,height:39).background(Color.accentInk.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
                                     VStack(alignment:.leading,spacing:6) {
-                                        Text(source.name).font(.system(size:14,weight:.semibold))
-                                        Text(m.cat.mainLibrary.name+" · 热存储").font(.callout).foregroundStyle(Color.muted)
+                                        Text(source.displayName).font(.system(size:14,weight:.semibold))
+                                        Text(m.cat.mainLibrary.name+" · 原件存储").font(.callout).foregroundStyle(Color.muted)
                                     }
                                     Spacer()
                                     Button("存储管理") { m.organizing = false; m.managing = true }.foregroundStyle(Color.accentInk)
