@@ -3,7 +3,7 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="Design/在册-使用手册.md">使用手册</a> &nbsp;·&nbsp;
-  <a href="PRIVACY.md">隐私政策</a> &nbsp;·&nbsp;
+  <a href="Legal/PRIVACY.md">隐私政策</a> &nbsp;·&nbsp;
   <a href="#商业授权">商业授权</a> &nbsp;·&nbsp;
   <a href="https://github.com/FancyShawn/Kept/releases">版本下载</a>
 </p>
@@ -12,7 +12,7 @@
 
 在册把 Mac 和多块硬盘上的照片、视频放在同一个图库里。硬盘离线时，仍能浏览本机保存的预览，查到原片在哪块盘上。
 
-无需注册账号。选择「原地建库」即可保留现有文件夹结构。符合[非商业许可](LICENSE)的用途免费，商业合作可[单独洽谈](COMMERCIAL.md)。
+无需注册账号。选择「原地建库」即可保留现有文件夹结构。符合[非商业许可](LICENSE)的用途免费，商业合作可[单独洽谈](Legal/COMMERCIAL.md)。
 
 ![在册的演示库。左侧是年份和相册，中间按拍摄日期排列照片，右侧列出所选照片的文件和备份记录。](Brand/README/details.jpg)
 
@@ -49,7 +49,7 @@ open 在册.app
 
 本地构建可离线运行，不连接更新服务器。正式渠道的签名、更新源和公证步骤见[版本发布说明](Design/版本发布.md)。
 
-首次打开选「体验演示库」，搜索 `8464` 查看上图中的实况照片。示例图库已配好模拟硬盘和备份位置，无需接入自己的设备。演示照片来自 [Pexels](https://www.pexels.com/zh-cn/)，照片和无声幻灯片均可离线浏览。详见[素材来源及使用说明](THIRD_PARTY_NOTICES.md#演示媒体)。
+首次打开选「体验演示库」，搜索 `8464` 查看上图中的实况照片。示例图库已配好模拟硬盘和备份位置，无需接入自己的设备。演示照片来自 [Pexels](https://www.pexels.com/zh-cn/)，照片和无声幻灯片均可离线浏览。详见[素材来源及使用说明](Legal/THIRD_PARTY_NOTICES.md#演示媒体)。
 
 在「全部素材」点照片左下角的数字展开相似照片。试着搜索 `没有备份的截图`，或点搜索框右侧的图片图标，选「用压缩图找原图」。[查看搜索与折叠用法](Design/在册-使用手册.md#在图库里找照片)
 
@@ -74,7 +74,7 @@ open 在册.app
 
 - **使用分析默认开启**，按库在本机汇总每天的操作次数和结果，不上传，不记录搜索词、文件名或路径。在「设置 → 使用分析」可停止记录、导出 CSV 或清空历史。关闭开关会保留已有统计。
 - **网络和凭据**　使用 SMB、阿里云盘在线盘点或已配置的在线更新时会访问相应服务。NAS 自动重连默认关闭。单独填写的重连密码保存在本机钥匙串。
-- **移除数据**　管理目录可能包含唯一原件。清理前请先确认原件位置并验证备份。详见[隐私政策](PRIVACY.md)和[安全反馈](SECURITY.md)。
+- **移除数据**　管理目录可能包含唯一原件。清理前请先确认原件位置并验证备份。详见[隐私政策](Legal/PRIVACY.md)和[安全反馈](.github/SECURITY.md)。
 
 ## 商业授权
 
@@ -82,13 +82,28 @@ open 在册.app
 
 将代码集成进商业产品、预装在出售的设备上、收费发行修改版或运营付费托管服务，通常需要事先获得书面商业授权。可以洽谈一次性许可、年费、按设备计费或收入分成。具体范围、费用和支持以双方签署的协议为准。
 
-请先阅读[商业授权说明](COMMERCIAL.md)，通过 [GitHub Issue](https://github.com/FancyShawn/Kept/issues/new) 简述用途、平台和大致规模。客户资料、报价和合同请留到私下沟通。另见[品牌使用](TRADEMARK.md)和[第三方与演示素材](THIRD_PARTY_NOTICES.md)。
+请先阅读[商业授权说明](Legal/COMMERCIAL.md)，通过 [GitHub Issue](https://github.com/FancyShawn/Kept/issues/new) 简述用途、平台和大致规模。客户资料、报价和合同请留到私下沟通。另见[品牌使用](Legal/TRADEMARK.md)和[第三方与演示素材](Legal/THIRD_PARTY_NOTICES.md)。
 
-Kept is source-available under [PolyForm Noncommercial 1.0.0](LICENSE). For commercial uses outside that license, obtain a [separate written license](COMMERCIAL.md).
+Kept is source-available under [PolyForm Noncommercial 1.0.0](LICENSE). For commercial uses outside that license, obtain a [separate written license](Legal/COMMERCIAL.md).
 
 ## 参与开发
 
-提交修改前请阅读[贡献指南](CONTRIBUTING.md)和[贡献者协议](CLA.md)。贡献者保留著作权，并授权项目方对贡献进行商业再许可。
+提交修改前请阅读[贡献指南](.github/CONTRIBUTING.md)和[贡献者协议](Legal/CLA.md)。贡献者保留著作权，并授权项目方对贡献进行商业再许可。
+
+<details>
+<summary>仓库目录</summary>
+
+| 目录 | 内容 |
+| --- | --- |
+| [Sources](Sources) | 应用入口 `Main.swift`、[核心逻辑](Sources/Core)和[界面](Sources/UI)，按功能分组 |
+| [Tests](Tests) | [核心测试](Tests/Core)、[界面回归](Tests/UI)、离线清单和更新验证 |
+| [Resources](Resources) | 应用配置、离线年度清单、演示库及素材来源 |
+| [Scripts](Scripts) | 构建、图标生成、版本管理和发布脚本 |
+| [Design](Design) | 使用手册、设计规范、交互原型和发布指南 |
+| [Brand](Brand) | 品牌标识和产品截图 |
+| [Legal](Legal) | 隐私政策、商业授权、贡献者协议和第三方声明 |
+
+</details>
 
 <details>
 <summary>运行测试</summary>
@@ -114,4 +129,4 @@ node Tests/AnnualInventory.js # 离线清单工具
 
 ---
 
-[示例图片来源](Samples.txt) · 界面截图来自在册演示库。
+[示例图片来源](Resources/Samples.txt) · 界面截图来自在册演示库。

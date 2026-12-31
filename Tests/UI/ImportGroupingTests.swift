@@ -29,7 +29,7 @@ import SwiftUI
         for dir in [work,disk,card] { try fm.createDirectory(at:dir,withIntermediateDirectories:false) }
         func copy(_ sample:Int,_ directory:URL,_ month:String,_ day:Int) throws {
             let file = directory.appendingPathComponent(month+String(format:"-%02d.jpg",day))
-            try fm.copyItem(at:URL(fileURLWithPath:"Samples/\(sample).jpg"),to:file)
+            try fm.copyItem(at:URL(fileURLWithPath:"Resources/Samples/\(sample).jpg"),to:file)
         }
         try copy(26,work,"2022-01",1)
         let existing = [1,3,4,8,10,13,18,19,21,23,28,29,30,31]

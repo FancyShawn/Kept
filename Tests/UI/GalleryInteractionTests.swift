@@ -304,7 +304,7 @@ import UniformTypeIdentifiers
             try m.store.prepareOriginals()
             let input = m.store.originals
             for id in 1...2 {
-                try FileManager.default.copyItem(at:URL(fileURLWithPath:"Samples/\(id).jpg"),to:input.appendingPathComponent("\(id).jpg"))
+                try FileManager.default.copyItem(at:URL(fileURLWithPath:"Resources/Samples/\(id).jpg"),to:input.appendingPathComponent("\(id).jpg"))
             }
             let source = Source(name:"Mac 本机",groupID:.local,path:input.path,medium:.mac,managedLocation:.app)
             let mac = try await ScannerEngine.scan(source,cache:m.store.cache) { _ in }
@@ -1286,7 +1286,7 @@ import UniformTypeIdentifiers
                 defer { if !demo { try? FileManager.default.removeItem(at:dir) } }
                 if !demo {
                     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
-                    try FileManager.default.copyItem(at:URL(fileURLWithPath:"Samples/1.jpg"),to:dir.appendingPathComponent("1.jpg"))
+                    try FileManager.default.copyItem(at:URL(fileURLWithPath:"Resources/Samples/1.jpg"),to:dir.appendingPathComponent("1.jpg"))
                 }
                 let draft = try m.referenceDraft(dir)
                 let review = try await FolderReview.prepare(draft,projects:[],catalog:m.cat,existing:m.all,cache:m.store.cache) { _ in }

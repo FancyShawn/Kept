@@ -21,7 +21,7 @@ if(fs.existsSync(file(lucide+'icons'))){
 }
 const photos={}
 for(const n of [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,22,24,28,29,30,31,32,33,34,35,36,37,90,92,93,94]){
-  photos[n]=b64('../../Samples/'+n+'.jpg','jpeg')
+  photos[n]=b64('../../Resources/Samples/'+n+'.jpg','jpeg')
 }
 const mark=b64('../../Brand/KeptMark.png','png')
 const manifest={photos,logo:mark}
@@ -29,7 +29,7 @@ const html=read('index.html')
  .replace('../../Brand/KeptMark.png',mark)
  .replace(/<link rel="stylesheet" href="(.+?)">/g,(_,src)=>'<style>\n'+read(src)+'\n</style>')
  .replace(/<script src="(.+?)"><\/script>/g,(_,src)=>'<script>\n'+(src==='base.js'?'window.keptMedia='+JSON.stringify(manifest)+';\n':'')+read(src)+'\n</script>')
- .replace('</body>',()=>'\n<!-- Photos from the project sample library. Credits:\n'+read('../../Samples.txt').split('\n').filter(x=>x&&photos[x.split(' ')[0]]).join('\n').replaceAll('--','- -')+'\n-->\n</body>')
+ .replace('</body>',()=>'\n<!-- Photos from the project sample library. Credits:\n'+read('../../Resources/Samples.txt').split('\n').filter(x=>x&&photos[x.split(' ')[0]]).join('\n').replaceAll('--','- -')+'\n-->\n</body>')
 const out=file('../../build/在册-交互原型.html')
 fs.mkdirSync(path.dirname(out),{recursive:true})
 fs.writeFileSync(out,html)

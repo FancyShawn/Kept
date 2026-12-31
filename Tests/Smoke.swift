@@ -42,8 +42,8 @@ import Foundation
         let a = temp.appendingPathComponent("local/2021")
         let b = temp.appendingPathComponent("nas/2021")
         for folder in [a,b] { try fm.createDirectory(at:folder,withIntermediateDirectories:true) }
-        let original = URL(fileURLWithPath:"Samples/0.jpg")
-        let other = URL(fileURLWithPath:"Samples/1.jpg")
+        let original = URL(fileURLWithPath:"Resources/Samples/0.jpg")
+        let other = URL(fileURLWithPath:"Resources/Samples/1.jpg")
         try fm.copyItem(at:original,to:a.appendingPathComponent("IMG_01.JPG"))
         try fm.copyItem(at:original,to:b.appendingPathComponent("renamed.JPG"))
         try fm.copyItem(at:other,to:b.appendingPathComponent("IMG_01.JPG"))

@@ -8,9 +8,9 @@ bundle="${APP_PATH:-在册.app}"
 app="$bundle/Contents"
 mkdir -p "$app/MacOS" "$app/Resources/Samples" build
 target="$(uname -m)-apple-macosx14.0"
-executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Info.plist)"
-version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
-number="$(plutil -extract CFBundleVersion raw Info.plist)"
+executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Resources/Info.plist)"
+version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+number="$(plutil -extract CFBundleVersion raw Resources/Info.plist)"
 [[ "$(grep -m 1 '^## ' CHANGELOG.md)" == "## $version ($number)" ]] || { echo "请同步 Info.plist 和更新日志" >&2; exit 1; }
 flags=(-swift-version 5 -whole-module-optimization -Onone -num-threads 4)
 identity="${KEPT_SIGN_IDENTITY:--}"
@@ -21,8 +21,9 @@ if [[ -n "${KEPT_FEED_URL:-}${KEPT_PUBLIC_KEY:-}" ]]; then
     source Scripts/sparkle.sh
     flags+=(-F "$frameworks" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
 fi
-swiftc "${flags[@]}" -target "$target" Sources/*.swift -o "$app/MacOS/$executable"
-cp Info.plist "$app/"
+source Scripts/sources.sh
+swiftc "${flags[@]}" -target "$target" Sources/Main.swift "${sources[@]}" -o "$app/MacOS/$executable"
+cp Resources/Info.plist "$app/"
 if [[ -n "${KEPT_FEED_URL:-}" ]]; then
     plist="$app/Info.plist"
     plutil -insert SUFeedURL -string "$KEPT_FEED_URL" "$plist"
@@ -43,19 +44,19 @@ if [[ -n "${KEPT_FEED_URL:-}" ]]; then
         codesign "${sign[@]}" "$embedded"
     fi
 fi
-cp CHANGELOG.md LICENSE NOTICE PRIVACY.md COMMERCIAL.md COMMERCIAL-AGREEMENT.md \
-    TRADEMARK.md THIRD_PARTY_NOTICES.md "$app/Resources/"
-mkdir -p "$app/Resources/LICENSES"
-cp LICENSES/*.txt "$app/Resources/LICENSES/"
+cp CHANGELOG.md LICENSE NOTICE "$app/Resources/"
+mkdir -p "$app/Resources/Legal/LICENSES"
+cp Legal/{PRIVACY,COMMERCIAL,COMMERCIAL-AGREEMENT,TRADEMARK,THIRD_PARTY_NOTICES}.md "$app/Resources/Legal/"
+cp Legal/LICENSES/*.txt "$app/Resources/Legal/LICENSES/"
 cp Design/在册-使用手册.md "$app/Resources/Manual.md"
 cp Brand/README/details.jpg "$app/Resources/WelcomeGallery.jpg"
 while read -r id url || [ -n "$id" ]; do
-    cp "Samples/$id.jpg" "$app/Resources/Samples/"
-done < Samples.txt
-cp Samples/*.mp4 "$app/Resources/Samples/"
-cp Samples.txt AnnualInventory.html "$app/Resources/"
-if [ -f Icon.swift ]; then
-    swiftc -target "$target" Icon.swift -o build/icon
+    cp "Resources/Samples/$id.jpg" "$app/Resources/Samples/"
+done < Resources/Samples.txt
+cp Resources/Samples/*.mp4 "$app/Resources/Samples/"
+cp Resources/Samples.txt Resources/AnnualInventory.html "$app/Resources/"
+if [ -f Scripts/Icon.swift ]; then
+    swiftc -target "$target" Scripts/Icon.swift -o build/icon
     build/icon
     cp build/KeptMark.png "$app/Resources/"
     iconutil -c icns build/AppIcon.iconset -o "$app/Resources/AppIcon.icns"

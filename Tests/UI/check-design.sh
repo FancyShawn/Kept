@@ -12,7 +12,7 @@ find Sources -name '*.swift' -print0 | xargs -0 perl -0777 -ne '
         [qr/\.font\s*\(\s*\.system\s*\(\s*size\s*:\s*24\b/, "use KeptUI.title"],
         [qr/\bstruct\s+(?:Demo|Personal|Sample)(?:Gallery|Sidebar|StorageCenter|SmartGallery|ImportCenter|RootView|LibrarySettings|Inspector|TrashBrowser|PreviewPanel)\b/, "use the shared library view"]
     );
-    if ($ARGV !~ m{^Sources/(?:Appearance|DeviceStorage|BackupSetup|ImportDistribution)\.swift$}) {
+    if ($ARGV !~ m{^Sources/UI/(?:Shared/Appearance|Storage/DeviceStorage|Backup/BackupSetup|Import/ImportDistribution)\.swift$}) {
         push @rules, [qr/\bColor\s*\(\s*(?:red|white|nsColor)\s*:/,"define adaptive colors in Appearance.swift"];
     }
     for my $rule (@rules) {
