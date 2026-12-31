@@ -77,7 +77,7 @@ import SwiftUI
         try fm.createDirectory(at:card,withIntermediateDirectories:false)
         for (index,sample) in [0,7,9,11,15,17,25,5,22,24,2,6].enumerated() {
             let name = String(format:"2026-10-%02d.jpg",index+1)
-            try fm.copyItem(at:URL(fileURLWithPath:"Samples/\(sample).jpg"),to:card.appendingPathComponent(name))
+            try fm.copyItem(at:URL(fileURLWithPath:"Resources/Samples/\(sample).jpg"),to:card.appendingPathComponent(name))
         }
         let flow = ImportFlow()
         @MainActor func waitUntilIdle() async throws {

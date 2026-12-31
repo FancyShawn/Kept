@@ -9,7 +9,7 @@ const media=window.keptMedia||{}
 const logo=media.logo||'../../Brand/KeptMark.png'
 const urls={}
 function img(n){
- if(!media.photos)return '../../Samples/'+n+'.jpg'
+ if(!media.photos)return '../../Resources/Samples/'+n+'.jpg'
  if(!urls[n]){
    if(!media.photos[n]){console.warn('Missing sample',n);return ''}
    const bytes=Uint8Array.from(atob(media.photos[n].split(',')[1]),c=>c.charCodeAt(0))

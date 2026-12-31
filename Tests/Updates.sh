@@ -18,7 +18,7 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
 ' "$stage/seed")"
 bash build.sh
 source Scripts/sparkle.sh
-number="$(plutil -extract CFBundleVersion raw Info.plist)"
+number="$(plutil -extract CFBundleVersion raw Resources/Info.plist)"
 mkdir "$stage/feed"
 zip="$stage/feed/Kept-$number.zip"
 ditto -c -k --keepParent "$APP_PATH" "$zip"

@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
-number="$(plutil -extract CFBundleVersion raw Info.plist)"
+version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+number="$(plutil -extract CFBundleVersion raw Resources/Info.plist)"
 if [[ "${1:-}" == next ]]; then
     next="${2:?用法: bash Scripts/release.sh next 0.10.1}"
     [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
@@ -11,8 +11,8 @@ if [[ "${1:-}" == next ]]; then
         for (i=1;i<=3;i++) if (a[i]+0 != b[i]+0) exit (a[i]+0 > b[i]+0)
     }' || { echo "版本号不能低于 $version" >&2; exit 1; }
     [[ "$(grep -m 1 '^## ' CHANGELOG.md)" == "## $version ($number)" ]] || { echo "请先完成当前版本的更新日志" >&2; exit 1; }
-    plutil -replace CFBundleShortVersionString -string "$next" Info.plist
-    plutil -replace CFBundleVersion -string "$((number+1))" Info.plist
+    plutil -replace CFBundleShortVersionString -string "$next" Resources/Info.plist
+    plutil -replace CFBundleVersion -string "$((number+1))" Resources/Info.plist
     echo "请在 CHANGELOG.md 顶部添加 ## $next ($((number+1))) 和本次更新内容"
     exit 0
 fi
