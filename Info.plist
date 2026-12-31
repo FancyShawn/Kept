@@ -41,6 +41,6 @@
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>NSPhotoLibraryUsageDescription</key><string>读取你选择的 Apple 照片图库，同步照片、视频、收藏和相册并缓存预览。不会修改原图库。</string>
  <key>NSHighResolutionCapable</key><true/>
- <key>NSHumanReadableCopyright</key><string>在册 · Kept　示例图片来自 Unsplash</string>
+ <key>NSHumanReadableCopyright</key><string>在册 · Kept　演示照片来自 Pexels</string>
 </dict>
 </plist>

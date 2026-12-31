@@ -43,7 +43,10 @@ if [[ -n "${KEPT_FEED_URL:-}" ]]; then
         codesign "${sign[@]}" "$embedded"
     fi
 fi
-cp CHANGELOG.md "$app/Resources/"
+cp CHANGELOG.md LICENSE NOTICE PRIVACY.md COMMERCIAL.md COMMERCIAL-AGREEMENT.md \
+    TRADEMARK.md THIRD_PARTY_NOTICES.md "$app/Resources/"
+mkdir -p "$app/Resources/LICENSES"
+cp LICENSES/*.txt "$app/Resources/LICENSES/"
 cp Design/在册-使用手册.md "$app/Resources/Manual.md"
 cp Brand/README/details.jpg "$app/Resources/WelcomeGallery.jpg"
 while read -r id url || [ -n "$id" ]; do

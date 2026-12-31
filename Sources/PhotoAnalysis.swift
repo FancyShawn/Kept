@@ -289,7 +289,7 @@ actor PhotoAnalyzer {
     private var running = [URL:UUID]()
 
     static func indexURL(_ catalog:Catalog,root:URL,version:Int = 2) -> URL {
-        let scope = (catalog.demo ? "demo-scenes2" : "personal")+"-"+catalog.current.id.uuidString
+        let scope = (catalog.demo ? "demo-pexels1" : "personal")+"-"+catalog.current.id.uuidString
         return root.appendingPathComponent("PhotoIndex-v\(version)-"+scope+".plist")
     }
 

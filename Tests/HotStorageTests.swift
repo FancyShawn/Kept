@@ -18,10 +18,13 @@ func exerciseHotStorage(_ root:URL) async throws {
         let old = work.appendingPathComponent("2022-02-22.jpg")
         let xmp = work.appendingPathComponent("2022-02-22.xmp")
         let fresh = card.appendingPathComponent("2026-11-22.jpg")
-        try fm.copyItem(at:URL(fileURLWithPath:"Samples/9.jpg"),to:old)
+        // Moving the old photo must free enough space for the incoming one.
+        let samples = try [9, 25].map { try Data(contentsOf:URL(fileURLWithPath:"Samples/\($0).jpg")) }
+            .sorted { $0.count > $1.count }
+        let original = samples[0], recent = samples[1]
+        try original.write(to:old)
         try Data("sidecar".utf8).write(to:xmp)
-        try fm.copyItem(at:URL(fileURLWithPath:"Samples/25.jpg"),to:fresh)
-        let original = try Data(contentsOf:old), recent = try Data(contentsOf:fresh)
+        try recent.write(to:fresh)
         try fm.setAttributes([.posixPermissions:0o444],ofItemAtPath:fresh.path)
         try fm.setAttributes([.posixPermissions:0o555],ofItemAtPath:card.path)
         defer { try? fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:card.path) }
